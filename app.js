@@ -1,21 +1,27 @@
 // ================================================================
-//  app.js — Court Automation PWA  |  v2 (UI Redesign)
+//  app.js — Court Automation PWA  |  v8 (PWA Scanner by Vijay)
 //  Changes:
-//  - Manual tab merged into QR tab
-//  - 3 case-type radio buttons (Manual/Civil/Criminal)
-//  - Dynamic tag datalist via updateTagList()
-//  - fileTag input used for both QR scan and manual send
-//  Firebase init, sendToPC, offline queue — all unchanged
+//  - Signature updated to "PWA Scanner by Vijay"
+//  - Persistent IndexedDB storage (navigator.storage.persist() + boot count sync)
+//  - Manual Entry DB Search radio (Vehicle No. / Challan No.) for targeted column lookup
+//  - Original CNR Number / Case Number input behavior preserved
 // ================================================================
 'use strict';
 
-// ── Firebase state (UNCHANGED) ───────────────────────────────────
-let db          = null;
-let presenceRef = null;
-let pcOnline    = false;
-let fbReady     = false;
+const APP_VERSION = 'v12';
 
-// ── Hardcoded Firebase defaults (UNCHANGED) ───────────────────────
+// ── Firebase state ───────────────────────────────────────────────
+let db             = null;
+let presenceRef    = null;
+let connRef        = null;
+let appControlRef  = null;
+let pcOnline       = false;
+let fbReady        = false;
+let fbConnected    = false;
+let isSyncing      = false;
+let reconnectTimer = null;
+
+// ── Hardcoded Firebase defaults ──────────────────────────────────
 const FB_DEFAULTS = {
   url   : 'https://court-automation-2-default-rtdb.firebaseio.com/',
   apiKey: 'AIzaSyBrgmFp4EXnO7Bb358fZdydk5HpI1UGS3o',
@@ -25,11 +31,60 @@ let FB_URL    = FB_DEFAULTS.url;
 let FB_APIKEY = FB_DEFAULTS.apiKey;
 let FB_PREFIX = '/automation';
 
+const FB_WRITE_TIMEOUT_MS = 10000;
+const DEFAULT_CNR_PREFIX     = 'UPBL04';
+const DEFAULT_VEHICLE_PREFIX = 'UP60';
+const DEFAULT_CHALLAN_PREFIX = 'UP';
+const DEFAULT_PREFIXES       = [DEFAULT_CNR_PREFIX, DEFAULT_VEHICLE_PREFIX, DEFAULT_CHALLAN_PREFIX];
+const SEARCH_TYPE_KEY        = 'ca_search_type';
+const DB_COL_KEY             = 'ca_db_search_col';
+const PREFIX_MODE_KEY        = 'ca_manual_prefix_mode';
+
+function normalizePrefix(p) {
+  let s = String(p || '/automation').trim();
+  if (!s.startsWith('/')) s = '/' + s;
+  return s.replace(/\/+$/, '') || '/automation';
+}
+
 const FB_PATH = () => ({
   presence    : `${FB_PREFIX}/system_status`,
   cnrQueue    : `${FB_PREFIX}/cnr_queue`,
   pendingScans: `${FB_PREFIX}/pending_scans`,
+  devices     : `${FB_PREFIX}/devices`,
+  appControl  : `${FB_PREFIX}/app_control`,
 });
+
+// ── Timeout helper for Firebase writes ───────────────────────────
+function withTimeout(promise, ms = FB_WRITE_TIMEOUT_MS, label = 'Firebase timeout') {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function restPushToPath(path, payload) {
+  const base = String(FB_URL || FB_DEFAULTS.url).trim().replace(/\/+$/, '');
+  const cleanPath = String(path || '').replace(/^\/+/, '');
+  const endpoint = `${base}/${cleanPath}.json`;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+  try {
+    const res = await fetch(endpoint, {
+      method : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body   : JSON.stringify(payload),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status}${errTxt ? ': ' + errTxt.slice(0, 80) : ''}`);
+    }
+    return await res.json();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 // ── App state ─────────────────────────────────────────────────────
 let scanCount      = 0;
@@ -45,11 +100,554 @@ const SCAN_LOCK_MS  = 1500;
 // Offline-first local queue + pairing session
 let localPendingQueue = [];
 let activeSession     = null;
-const LPQ_KEY     = 'pwa_local_pending_queue';
-const SESSION_KEY = 'pwa_active_session';
+const LPQ_KEY         = 'pwa_local_pending_queue';
+const SESSION_KEY     = 'pwa_active_session';
+const RECENT_TAGS_KEY = 'ca_recent_tags';
+const DB_CHECK_KEY    = 'ca_db_check_mode';
+const CSV_META_KEY    = 'ca_csv_db_meta';
+const DEVICE_ID_KEY   = 'ca_device_id';
 
 // ── DOM ───────────────────────────────────────────────────────────
 const $ = id => document.getElementById(id);
+
+// ================================================================
+//  DEVICE TELEMETRY & REMOTE APP CONTROL (UP / DOWN)
+// ================================================================
+function getOrCreateDeviceId() {
+  let id = '';
+  try { id = localStorage.getItem(DEVICE_ID_KEY) || ''; } catch(_) {}
+  if (!id) {
+    const rand = Math.random().toString(36).slice(2, 8).toUpperCase();
+    const ts   = Date.now().toString(36).toUpperCase();
+    id = `DEV_${ts}_${rand}`;
+    try { localStorage.setItem(DEVICE_ID_KEY, id); } catch(_) {}
+  }
+  const el = $('cfgDeviceId');
+  if (el) el.textContent = id;
+  return id;
+}
+
+function registerDeviceTelemetry() {
+  if (!db || !fbReady) return;
+  const deviceId = getOrCreateDeviceId();
+  const devRef = db.ref(`${FB_PATH().devices}/${deviceId}`);
+  const tsVal = (firebase?.database?.ServerValue?.TIMESTAMP) || Date.now();
+
+  const payload = {
+    deviceId      : deviceId,
+    appName       : 'PWA Scanner by Vijay',
+    appVersion    : APP_VERSION,
+    online        : true,
+    platform      : navigator.platform || 'unknown',
+    screen        : `${window.screen?.width || 0}x${window.screen?.height || 0}`,
+    userAgent     : String(navigator.userAgent || '').slice(0, 140),
+    pairedSession : activeSession || 'none',
+    lastSeen      : tsVal,
+  };
+
+  try {
+    devRef.onDisconnect().update({
+      online  : false,
+      lastSeen: tsVal,
+    });
+    devRef.update(payload).catch(err => {
+      console.warn('[PWA] Device telemetry write skipped:', err.message);
+    });
+  } catch (err) {
+    console.warn('[PWA] Device telemetry error:', err.message);
+  }
+}
+
+function startAppControlListener() {
+  if (!db) return;
+  if (appControlRef) appControlRef.off();
+  appControlRef = db.ref(FB_PATH().appControl);
+  appControlRef.on('value', snap => {
+    const val = snap.val();
+    const overlay = $('appDisabledOverlay');
+    const msgEl   = $('appDisabledMsg');
+    if (!overlay) return;
+
+    if (val && val.enabled === false) {
+      if (msgEl) {
+        msgEl.textContent = val.message || 'यह ऐप अभी एडमिन द्वारा बंद किया गया है।';
+      }
+      overlay.classList.add('show');
+      if (scannerRunning) stopCamera();
+    } else {
+      overlay.classList.remove('show');
+    }
+  }, err => {
+    console.warn('[PWA] app_control listener warning:', err.message);
+  });
+}
+
+// ================================================================
+//  INDEXEDDB — PERSISTENT VEHICLE & CHALLAN CSV DATABASE
+// ================================================================
+const IDB_NAME    = 'CourtAutomationCSV_DB';
+const IDB_VERSION = 1;
+const IDB_STORE   = 'challans';
+let   idbInstance = null;
+
+async function requestPersistentStorage() {
+  try {
+    if (navigator.storage && navigator.storage.persist) {
+      const granted = await navigator.storage.persist();
+      console.log('[PWA] Persistent storage:', granted ? 'granted' : 'best-effort');
+    }
+  } catch(_) {}
+}
+
+function openCsvIDB() {
+  if (idbInstance) return Promise.resolve(idbInstance);
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) {
+      reject(new Error('IndexedDB आपके ब्राउज़र में सपोर्ट नहीं है।'));
+      return;
+    }
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = e => {
+      const database = e.target.result;
+      if (!database.objectStoreNames.contains(IDB_STORE)) {
+        const store = database.createObjectStore(IDB_STORE, { keyPath: 'id', autoIncrement: true });
+        store.createIndex('vehicleNo', 'v', { unique: false });
+        store.createIndex('challanNo', 'c', { unique: false });
+      }
+    };
+    req.onsuccess = e => {
+      idbInstance = e.target.result;
+      resolve(idbInstance);
+    };
+    req.onerror = e => reject(e.target.error || new Error('IndexedDB open failed'));
+  });
+}
+
+async function getActualIdbCount() {
+  try {
+    const database = await openCsvIDB();
+    return await new Promise((resolve) => {
+      const tx  = database.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).count();
+      req.onsuccess = e => resolve(e.target.result || 0);
+      req.onerror   = () => resolve(0);
+    });
+  } catch(_) {
+    return 0;
+  }
+}
+
+function normKey(val) {
+  return String(val || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function isVehicleNumber(str) {
+  return /^[A-Z]{2}\d{2}[A-Z]{1,2}\d{4}$/.test(normKey(str));
+}
+
+function isChallan20(str) {
+  return /^UP\d{18}$/.test(normKey(str));
+}
+
+function getCsvMeta() {
+  try {
+    const raw = localStorage.getItem(CSV_META_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch(_) { return null; }
+}
+
+async function syncCsvStatsFromIDB() {
+  const actualCount = await getActualIdbCount();
+  let meta = getCsvMeta();
+  if (actualCount > 0 && (!meta || meta.count !== actualCount)) {
+    meta = {
+      count    : actualCount,
+      fileName : meta?.fileName || 'Saved CSV',
+      updatedAt: meta?.updatedAt || new Date().toLocaleString('en-IN', { timeZone:'Asia/Kolkata', hour12:true }),
+    };
+    try { localStorage.setItem(CSV_META_KEY, JSON.stringify(meta)); } catch(_) {}
+  } else if (actualCount === 0 && meta) {
+    localStorage.removeItem(CSV_META_KEY);
+    meta = null;
+  }
+  updateCsvStatsUI(meta);
+}
+
+function updateCsvStatsUI(passedMeta) {
+  const meta   = passedMeta !== undefined ? passedMeta : getCsvMeta();
+  const status = $('csvDbStatusLabel');
+  const count  = $('csvDbCountLabel');
+  const time   = $('csvDbTimeLabel');
+  if (!status || !count || !time) return;
+  if (meta && meta.count > 0) {
+    status.textContent = '🟢 Ready (' + (meta.fileName || 'CSV') + ')';
+    status.style.color = 'var(--green)';
+    count.textContent  = Number(meta.count).toLocaleString('en-IN') + ' rows';
+    time.textContent   = meta.updatedAt || '—';
+  } else {
+    status.textContent = '⚪ कोई CSV अपलोड नहीं है';
+    status.style.color = 'var(--slate-600)';
+    count.textContent  = '0';
+    time.textContent   = '—';
+  }
+}
+
+async function clearCsvDatabase() {
+  const database = await openCsvIDB();
+  await new Promise((resolve, reject) => {
+    const tx  = database.transaction(IDB_STORE, 'readwrite');
+    const req = tx.objectStore(IDB_STORE).clear();
+    req.onsuccess = () => resolve();
+    req.onerror   = e => reject(e.target.error);
+  });
+  localStorage.removeItem(CSV_META_KEY);
+  updateCsvStatsUI(null);
+}
+
+function parseCsvRow(line, sep) {
+  const out = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === sep && !inQuotes) {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function detectCsvColumns(headers) {
+  const norm = headers.map(h => String(h || '').toLowerCase().replace(/[^a-z0-9]/g, ''));
+  const findIdx = (patterns) => {
+    for (const p of patterns) {
+      const idx = norm.findIndex(h => h === p);
+      if (idx !== -1) return idx;
+    }
+    for (const p of patterns) {
+      const idx = norm.findIndex(h => h.includes(p));
+      if (idx !== -1) return idx;
+    }
+    return -1;
+  };
+  return {
+    vehIdx    : findIdx(['vehiclenumber', 'vehicleno', 'vehno', 'vehicle', 'regno', 'registrationno']),
+    challanIdx: findIdx(['challannumber', 'challanno', 'challan', 'challanid']),
+    courtIdx  : findIdx(['courtname', 'court', 'courtcomplex', 'courttitle']),
+  };
+}
+
+function insertCsvBatch(database, batch) {
+  return new Promise((resolve, reject) => {
+    const tx    = database.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    for (let i = 0; i < batch.length; i++) {
+      store.add(batch[i]);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror    = e => reject(e.target.error || new Error('Batch insert failed'));
+  });
+}
+
+async function importCsvFile(file) {
+  const prog    = $('csvProg');
+  const bar     = $('csvBar');
+  const lbl     = $('csvProgLabel');
+  const input   = $('csvDbInput');
+  prog.classList.add('show');
+  bar.style.width = '5%';
+  lbl.textContent = 'CSV फ़ाइल पढ़ी जा रही है…';
+  if (input) input.disabled = true;
+
+  await requestPersistentStorage();
+
+  try {
+    const text = await file.text();
+    const cleanText = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+    const lines = cleanText.split(/\r?\n/);
+    if (lines.length < 2) throw new Error('CSV में डेटा नहीं मिला।');
+
+    const headerLine = lines[0];
+    const sep = (headerLine.split(',').length >= headerLine.split(';').length) ? ',' : ';';
+    const headers = parseCsvRow(headerLine, sep);
+    const cols = detectCsvColumns(headers);
+
+    if (cols.vehIdx === -1 && cols.challanIdx === -1) {
+      throw new Error('Vehicle Number या Challan Number कॉलम नहीं मिला। हेडर जाँचें।');
+    }
+
+    lbl.textContent = 'पुराना डेटा साफ हो रहा है…';
+    bar.style.width = '10%';
+    const database = await openCsvIDB();
+    await clearCsvDatabase();
+
+    const totalLines = lines.length - 1;
+    const CHUNK_SIZE = 4000;
+    let batch = [];
+    let savedCount = 0;
+
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line || !line.trim()) continue;
+      const row = parseCsvRow(line, sep);
+      const rawV = cols.vehIdx     !== -1 ? (row[cols.vehIdx]     || '') : '';
+      const rawC = cols.challanIdx !== -1 ? (row[cols.challanIdx] || '') : '';
+      const rawK = cols.courtIdx   !== -1 ? (row[cols.courtIdx]   || '') : '';
+
+      const vNorm = normKey(rawV);
+      const cNorm = normKey(rawC);
+      if (!vNorm && !cNorm) continue;
+
+      batch.push({
+        v  : vNorm,
+        c  : cNorm,
+        vr : rawV.trim().toUpperCase(),
+        cr : rawC.trim().toUpperCase(),
+        ct : rawK.trim() || '—',
+      });
+
+      if (batch.length >= CHUNK_SIZE) {
+        await insertCsvBatch(database, batch);
+        savedCount += batch.length;
+        batch = [];
+        const pct = Math.min(98, 10 + Math.round((i / totalLines) * 88));
+        bar.style.width = pct + '%';
+        lbl.textContent = `Saving… ${savedCount.toLocaleString('en-IN')} rows (${pct}%)`;
+        await new Promise(r => setTimeout(r, 0));
+      }
+    }
+
+    if (batch.length) {
+      await insertCsvBatch(database, batch);
+      savedCount += batch.length;
+      batch = [];
+    }
+
+    const meta = {
+      count    : savedCount,
+      fileName : file.name,
+      updatedAt: new Date().toLocaleString('en-IN', { timeZone:'Asia/Kolkata', hour12:true }),
+    };
+    localStorage.setItem(CSV_META_KEY, JSON.stringify(meta));
+    updateCsvStatsUI(meta);
+
+    bar.style.width = '100%';
+    lbl.textContent = `✅ Complete! ${savedCount.toLocaleString('en-IN')} records saved.`;
+    toast(`✅ ${savedCount.toLocaleString('en-IN')} CSV records सेव हो गए!`, 'ok', 4000);
+    setTimeout(() => prog.classList.remove('show'), 2500);
+  } catch (err) {
+    lbl.textContent = '❌ Error: ' + err.message;
+    toast('❌ CSV Error: ' + err.message, 'err', 5000);
+    setTimeout(() => prog.classList.remove('show'), 3500);
+  } finally {
+    if (input) { input.disabled = false; input.value = ''; }
+  }
+}
+
+async function queryCsvDatabase(rawQuery, forcedCol = null) {
+  const key = normKey(rawQuery);
+  if (!key) return { query: rawQuery, key: '', type: 'unknown', rows: [] };
+
+  const actualCount = await getActualIdbCount();
+  if (!actualCount) {
+    return { query: rawQuery, key, type: 'no_db', rows: [] };
+  }
+
+  const database = await openCsvIDB();
+  const readByIndex = (indexName, k) => new Promise((resolve, reject) => {
+    const tx  = database.transaction(IDB_STORE, 'readonly');
+    const idx = tx.objectStore(IDB_STORE).index(indexName);
+    const req = idx.getAll(IDBKeyRange.only(k));
+    req.onsuccess = e => resolve(e.target.result || []);
+    req.onerror   = e => reject(e.target.error);
+  });
+
+  if (forcedCol === 'vehicle') {
+    const rows = await readByIndex('vehicleNo', key);
+    return { query: rawQuery, key, type: 'vehicle', rows };
+  }
+  if (forcedCol === 'challan') {
+    const rows = await readByIndex('challanNo', key);
+    return { query: rawQuery, key, type: 'challan', rows };
+  }
+
+  if (isChallan20(key)) {
+    const rows = await readByIndex('challanNo', key);
+    return { query: rawQuery, key, type: 'challan', rows };
+  }
+  if (isVehicleNumber(key)) {
+    const rows = await readByIndex('vehicleNo', key);
+    return { query: rawQuery, key, type: 'vehicle', rows };
+  }
+
+  let rows = await readByIndex('vehicleNo', key);
+  if (rows.length) return { query: rawQuery, key, type: 'vehicle', rows };
+  rows = await readByIndex('challanNo', key);
+  return { query: rawQuery, key, type: rows.length ? 'challan' : 'unknown', rows };
+}
+
+let lastDbMatchedRows       = [];
+let lastManualDbMatchedRows = [];
+
+function renderDbResultInto(res, ids, storeRowsCb) {
+  const card       = $(ids.card);
+  const title      = $(ids.title);
+  const badge      = $(ids.badge);
+  const body       = $(ids.body);
+  const sendAllBtn = $(ids.sendAll);
+  if (!card || !title || !badge || !body) return;
+
+  card.style.display = 'block';
+  body.textContent = '';
+
+  if (res.type === 'no_db') {
+    title.textContent = '🗄️ Database Empty';
+    badge.className = 'db-badge empty';
+    badge.textContent = 'No CSV';
+    if (sendAllBtn) sendAllBtn.style.display = 'none';
+    const msg = document.createElement('div');
+    msg.className = 'info info-orange';
+    msg.style.marginBottom = '0';
+    msg.textContent = '⚠️ पहले Settings टैब में जाकर CSV फाइल अपलोड करें।';
+    body.appendChild(msg);
+    storeRowsCb([]);
+    return;
+  }
+
+  const rows = res.rows || [];
+  storeRowsCb(rows);
+
+  if (!rows.length) {
+    title.textContent = `🔍 ${res.key}`;
+    badge.className = 'db-badge empty';
+    badge.textContent = 'Not Found (0)';
+    if (sendAllBtn) sendAllBtn.style.display = 'none';
+    const msg = document.createElement('div');
+    msg.style.cssText = 'font-size:12px;color:var(--slate-500);padding:6px 2px;';
+    msg.textContent = '❌ यह नंबर अपलोड किए गए CSV डेटाबेस में नहीं मिला।';
+    body.appendChild(msg);
+    return;
+  }
+
+  title.textContent = `🚗 ${res.key}`;
+  badge.className = 'db-badge found';
+  badge.textContent = `${rows.length} Challan${rows.length > 1 ? 's' : ''} Found`;
+  if (sendAllBtn) sendAllBtn.style.display = rows.length > 1 ? 'inline-flex' : 'none';
+
+  const wrap = document.createElement('div');
+  wrap.className = 'db-table-wrap';
+  const tbl = document.createElement('table');
+  tbl.className = 'db-table';
+
+  const thead = document.createElement('thead');
+  thead.innerHTML = '<tr><th>Vehicle No.</th><th>Challan No.</th><th>Court Name</th><th>Action</th></tr>';
+  tbl.appendChild(thead);
+
+  const tbody = document.createElement('tbody');
+  rows.forEach(row => {
+    const tr = document.createElement('tr');
+
+    const tdV = document.createElement('td');
+    tdV.className = 'mono';
+    tdV.textContent = row.vr || row.v || '—';
+
+    const tdC = document.createElement('td');
+    tdC.className = 'mono';
+    tdC.textContent = row.cr || row.c || '—';
+
+    const tdCt = document.createElement('td');
+    tdCt.textContent = row.ct || '—';
+
+    const tdAct = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-green btn-xs';
+    btn.textContent = '📤 Send';
+    const challanToSend = row.c || row.cr || '';
+    if (!challanToSend) btn.disabled = true;
+    btn.addEventListener('click', () => {
+      const activeTag = $('fileTag')?.value?.trim() || '';
+      addToLocalQueue(challanToSend, activeTag, 'cnr');
+      btn.textContent = '✅ Sent';
+      btn.style.background = '#15803d';
+    });
+    tdAct.appendChild(btn);
+
+    tr.appendChild(tdV);
+    tr.appendChild(tdC);
+    tr.appendChild(tdCt);
+    tr.appendChild(tdAct);
+    tbody.appendChild(tr);
+  });
+
+  tbl.appendChild(tbody);
+  wrap.appendChild(tbl);
+  body.appendChild(wrap);
+}
+
+async function runDbLookupAndShow(queryText, target = 'ocr', forcedCol = null) {
+  try {
+    const res = await queryCsvDatabase(queryText, forcedCol);
+    if (target === 'manual') {
+      renderDbResultInto(res, {
+        card   : 'manualDbResultCard',
+        title  : 'manualDbResultTitle',
+        badge  : 'manualDbResultBadge',
+        body   : 'manualDbResultBody',
+        sendAll: 'manualDbSendAllBtn',
+      }, rows => { lastManualDbMatchedRows = rows; });
+    } else {
+      renderDbResultInto(res, {
+        card   : 'dbResultCard',
+        title  : 'dbResultTitle',
+        badge  : 'dbResultBadge',
+        body   : 'dbResultBody',
+        sendAll: 'dbSendAllBtn',
+      }, rows => { lastDbMatchedRows = rows; });
+    }
+    return res;
+  } catch (err) {
+    toast('❌ DB Search Error: ' + err.message, 'err', 3000);
+    return null;
+  }
+}
+
+$('dbSendAllBtn')?.addEventListener('click', () => {
+  if (!lastDbMatchedRows.length) return;
+  const ocrTag = $('fileTag')?.value?.trim() || '';
+  let sent = 0;
+  lastDbMatchedRows.forEach(row => {
+    const ch = row.c || row.cr || '';
+    if (ch) { addToLocalQueue(ch, ocrTag, 'cnr'); sent++; }
+  });
+  if (sent) toast(`✅ ${sent} Challan(s) Queue में भेजे गए!`, 'ok', 3000);
+});
+
+$('manualDbSendAllBtn')?.addEventListener('click', () => {
+  if (!lastManualDbMatchedRows.length) return;
+  const tag = $('fileTag')?.value?.trim() || '';
+  let sent = 0;
+  lastManualDbMatchedRows.forEach(row => {
+    const ch = row.c || row.cr || '';
+    if (ch) { addToLocalQueue(ch, tag, 'cnr'); sent++; }
+  });
+  if (sent) toast(`✅ ${sent} Challan(s) Queue में भेजे गए!`, 'ok', 3000);
+});
+
+function isDbCheckOn() {
+  try { return localStorage.getItem(DB_CHECK_KEY) === '1'; } catch(_) { return false; }
+}
 
 // ================================================================
 //  LOCAL QUEUE HELPERS
@@ -82,7 +680,8 @@ function loadSession() {
   activeSession = localStorage.getItem(SESSION_KEY) || null;
   updateSessionStatus();
 }
-// ── ⚡ Urgent Mode (sticky) — only adds the isUrgent flag; Firebase / pairing code is untouched ──
+
+// ── ⚡ Urgent Mode (sticky) ──
 const URGENT_KEY = 'ca_urgent_mode';
 function isUrgentOn() { try { return localStorage.getItem(URGENT_KEY) === '1'; } catch(_) { return false; } }
 function initUrgentToggles() {
@@ -96,9 +695,14 @@ function initUrgentToggles() {
   paint();
 }
 let urgentSyncTimer = null;
-function urgentAutoSend() {                 // reuses the existing autoSyncLocalQueue() — no new Firebase code
+let pendingResync   = false;
+function urgentAutoSend() {
+  if (!activeSession) {
+    toast('⚠️ Urgent ON है पर PC pair नहीं है — पहले PC का QR scan करें!', 'warn', 3500);
+    return;
+  }
   clearTimeout(urgentSyncTimer);
-  urgentSyncTimer = setTimeout(() => { try { autoSyncLocalQueue(); } catch(_) {} }, 400);
+  urgentSyncTimer = setTimeout(() => { try { autoSyncLocalQueue(); } catch(_) {} }, 120);
 }
 function addToLocalQueue(cnr, tag, searchType) {
   const item = {
@@ -109,14 +713,15 @@ function addToLocalQueue(cnr, tag, searchType) {
     formattedTime: new Date().toLocaleString('en-IN', { timeZone:'Asia/Kolkata', hour12:true }),
     status:'pending', source:'pwa',
   };
-  if (isUrgentOn()) item.isUrgent = true;   // appended only — existing keys unchanged
+  if (isUrgentOn()) item.isUrgent = true;
+  if (tag) saveRecentTag(tag);
   lqAdd(item);
   if (item.isUrgent) urgentAutoSend();
   toast('Queued: ' + item.cnr + ' (' + localPendingQueue.length + ' total)', 'ok', 2000);
 }
 
 // ================================================================
-//  TAG ARRAYS
+//  TAG ARRAYS & QUICK-TAP RECENT TAG CHIPS
 // ================================================================
 const commonTags = [
   'Summons / Notices (समन / नोटिस)',
@@ -156,6 +761,51 @@ const criminalTags = [
   'Accused Hostile (अभियुक्त पक्षद्रोही)',
 ];
 
+function getRecentTags() {
+  try {
+    const raw = localStorage.getItem(RECENT_TAGS_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(arr) && arr.length) return arr;
+  } catch(_) {}
+  return [
+    'Evidence (साक्ष्य / गवाही)',
+    'Summons / Notices (समन / नोटिस)',
+    'Final Argument (अंतिम बहस)',
+    'Urgent (अति आवश्यक)',
+  ];
+}
+
+function saveRecentTag(tag) {
+  const t = String(tag || '').trim();
+  if (!t) return;
+  const list = getRecentTags().filter(x => x !== t);
+  list.unshift(t);
+  try { localStorage.setItem(RECENT_TAGS_KEY, JSON.stringify(list.slice(0, 4))); } catch(_) {}
+  renderQuickTagChips();
+}
+
+function renderQuickTagChips() {
+  const wrap = $('quickTagChips');
+  if (!wrap) return;
+  const cur = $('fileTag')?.value?.trim() || '';
+  const tags = getRecentTags();
+  wrap.textContent = '';
+  tags.forEach(t => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'quick-tag-chip' + (cur === t ? ' active' : '');
+    btn.textContent = t.split(' (')[0];
+    btn.title = t;
+    btn.addEventListener('click', () => {
+      $('fileTag').value = t;
+      $('activeTagLabel').textContent = t;
+      localStorage.setItem('ca_last_tag', t);
+      renderQuickTagChips();
+    });
+    wrap.appendChild(btn);
+  });
+}
+
 // ================================================================
 //  updateTagList() — rebuilds <datalist> based on radio selection
 // ================================================================
@@ -165,13 +815,12 @@ function updateTagList() {
   if (!datalist) return;
 
   let tags;
-  if (selected === 'civil')    tags = [...commonTags, ...civilTags];
+  if (selected === 'civil')         tags = [...commonTags, ...civilTags];
   else if (selected === 'criminal') tags = [...commonTags, ...criminalTags];
-  else                          tags = [...commonTags];  // manual (default)
+  else                              tags = [...commonTags];
 
   datalist.innerHTML = tags.map(t => `<option value="${t}"></option>`).join('');
 
-  // Update radio label styles
   document.querySelectorAll('.ct-radio').forEach(el => {
     el.classList.remove('active-manual', 'active-civil', 'active-criminal');
   });
@@ -179,18 +828,15 @@ function updateTagList() {
   const lbl = $(labelMap[selected]);
   if (lbl) lbl.classList.add(`active-${selected}`);
 
-  // Update active tag label
   const cur = $('fileTag')?.value || '';
   $('activeTagLabel').textContent = cur || '—';
 }
 
-// Wire radio buttons — save selection, PRESERVE existing tag
 document.querySelectorAll('input[name="caseType"]').forEach(radio => {
   radio.addEventListener('change', () => {
-    const prevTag = $('fileTag').value; // save before rebuild
+    const prevTag = $('fileTag').value;
     localStorage.setItem('ca_case_type', radio.value);
     updateTagList();
-    // Always restore the previous tag — don't clear on type change
     if (prevTag) {
       $('fileTag').value = prevTag;
       $('activeTagLabel').textContent = prevTag;
@@ -199,16 +845,18 @@ document.querySelectorAll('input[name="caseType"]').forEach(radio => {
   });
 });
 
-// Update active tag label + save to localStorage on every change
 $('fileTag').addEventListener('change', () => {
   const val = $('fileTag').value;
   $('activeTagLabel').textContent = val || '—';
   localStorage.setItem('ca_last_tag', val);
+  if (val.trim()) saveRecentTag(val.trim());
+  else renderQuickTagChips();
 });
 $('fileTag').addEventListener('input', () => {
   const val = $('fileTag').value;
   $('activeTagLabel').textContent = val || '—';
   localStorage.setItem('ca_last_tag', val);
+  renderQuickTagChips();
 });
 
 // ================================================================
@@ -229,32 +877,88 @@ function toast(msg, type = '', duration = 3000) {
 }
 
 // ================================================================
-//  FIREBASE INIT  (UNCHANGED)
+//  FIREBASE INIT & REAL-TIME CONNECTION MONITOR
 // ================================================================
-function initFirebase(url, apiKey, prefix) {
+async function initFirebase(url, apiKey, prefix, forceReinit = false) {
   try {
-    try { firebase.app(); }
-    catch (_) {
+    if (typeof firebase === 'undefined') {
+      throw new Error('Firebase SDK load नहीं हुआ। Internet check करें।');
+    }
+    const cleanUrl = String(url || '').trim();
+    if (!cleanUrl) throw new Error('Database URL खाली है।');
+
+    if (forceReinit && firebase.apps.length) {
+      try { if (presenceRef) presenceRef.off(); } catch(_) {}
+      try { if (connRef) connRef.off(); } catch(_) {}
+      try { if (appControlRef) appControlRef.off(); } catch(_) {}
+      presenceRef = null;
+      connRef = null;
+      appControlRef = null;
+      await firebase.app().delete();
+    }
+
+    if (!firebase.apps.length) {
       firebase.initializeApp({
         apiKey     : apiKey || 'placeholder-key',
-        databaseURL: url,
-        projectId  : (url.match(/https:\/\/([^.]+)\./) || [])[1] || 'app',
+        databaseURL: cleanUrl,
+        projectId  : (cleanUrl.match(/https:\/\/([^.]+)\./) || [])[1] || 'app',
         appId      : '1:000000000000:web:0000000000000000',
       });
     }
+
     db = firebase.database();
-    FB_PREFIX = prefix || '/automation';
+    db.goOnline();
+    FB_URL    = cleanUrl;
+    FB_APIKEY = apiKey;
+    FB_PREFIX = normalizePrefix(prefix);
     fbReady   = true;
+    fbConnected = false;
     console.log('[PWA] Firebase initialized ✅ | prefix:', FB_PREFIX);
     return true;
   } catch (err) {
+    fbReady = false;
+    fbConnected = false;
     console.error('[PWA] Firebase init error:', err.message);
     return false;
   }
 }
 
+function reconnectFirebase() {
+  if (!db || !fbReady) return;
+  if (!navigator.onLine) return;
+  clearTimeout(reconnectTimer);
+  try {
+    db.goOnline();
+  } catch(_) {}
+}
+
+function startConnectionListener() {
+  if (!db) return;
+  if (connRef) connRef.off();
+  connRef = db.ref('.info/connected');
+  connRef.on('value', snap => {
+    fbConnected = snap.val() === true;
+    const statusLbl = $('cfgStatusLabel');
+    if (fbConnected) {
+      if (statusLbl) statusLbl.textContent = '🟢 Connected (Live)';
+      console.log('[PWA] Firebase socket connected ✅');
+      registerDeviceTelemetry();
+      setTimeout(() => {
+        syncOfflineQueue();
+        autoSyncLocalQueue();
+      }, 300);
+    } else {
+      if (statusLbl) {
+        statusLbl.textContent = navigator.onLine ? '🟡 Reconnecting…' : '🔴 Offline';
+      }
+      if (!navigator.onLine) updatePcStatus('offline', null);
+      console.warn('[PWA] Firebase socket disconnected');
+    }
+  });
+}
+
 // ================================================================
-//  PC PRESENCE  (UNCHANGED)
+//  PC PRESENCE
 // ================================================================
 function startPresenceListener() {
   if (!db) return;
@@ -287,7 +991,7 @@ function updatePcStatus(state, ts) {
 }
 
 // ================================================================
-//  TAB NAVIGATION (3 tabs: qr, ocr, settings)
+//  TAB NAVIGATION (pre-warm OCR worker when OCR tab is opened)
 // ================================================================
 document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -295,11 +999,14 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
     $(`tab-${btn.dataset.tab}`).classList.add('active');
+    if (btn.dataset.tab === 'ocr') {
+      ensureOcrWorker().catch(() => {});
+    }
   });
 });
 
 // ================================================================
-//  QR SCANNER
+//  QR SCANNER (fps=18 + native BarcodeDetector enabled)
 // ================================================================
 $('contScanRow').addEventListener('click', () => {
   const cb = $('continuousScan'); cb.checked = !cb.checked;
@@ -317,13 +1024,17 @@ async function startCamera() {
   $('camPlaceholder').style.display = 'none';
   $('startCamBtn').disabled = true; $('startCamBtn').textContent = '⏳ Starting…';
   try {
+    if (typeof Html5Qrcode === 'undefined') throw new Error('QR Scanner library लोड हो रही है, कृपया कुछ सेकंड बाद पुनः प्रयास करें।');
     const devices = await Html5Qrcode.getCameras();
     if (!devices?.length) throw new Error('कोई camera नहीं मिला।');
     const cam = devices.find(d => /back|rear|environment/i.test(d.label)) || devices[devices.length-1];
-    qrScanner = new Html5Qrcode('qr-reader');
+    qrScanner = new Html5Qrcode('qr-reader', {
+      experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+      verbose: false,
+    });
     await qrScanner.start(
       { deviceId: { exact: cam.id } },
-      { fps:10, qrbox:{width:240,height:240}, aspectRatio:1.0, disableFlip:false },
+      { fps:18, qrbox:{width:240,height:240}, aspectRatio:1.0, disableFlip:false },
       onQRSuccess, onQRError
     );
     scannerRunning = true;
@@ -359,21 +1070,23 @@ function onQRSuccess(text, result) {
   setTimeout(() => { scanLocked = false; }, SCAN_LOCK_MS);
   lastCode = text; lastScanTime = now;
   playBeep();
-  // Intercept pairing QR — do NOT add to queue
   if (text.startsWith('court_session_')) {
     activeSession = text;
     localStorage.setItem(SESSION_KEY, text);
     updateSessionStatus();
+    reconnectFirebase();
+    registerDeviceTelemetry();
     displayQRResult('Paired: ' + text, result);
-    toast('PC se pair ho gaya: ' + text.slice(-8), 'ok', 4000);
+    toast('✅ PC से Pair हो गया: ' + text.slice(-8) + ' (तुरंत Send के लिए तैयार)', 'ok', 4000);
     if (!continuousMode) stopCamera();
-    return; // Do NOT add to queue
+    if (localPendingQueue.length) autoSyncLocalQueue();
+    return;
   }
-  // Normal scan → local queue
   scanCount++; $('scanCountDisplay').textContent = scanCount;
   displayQRResult(text, result);
   const tag        = $('fileTag').value.trim();
-  const searchType = document.querySelector('input[name="searchType"]:checked')?.value || 'cnr';
+  const selMode    = document.querySelector('input[name="manualMode"]:checked')?.value || 'cnr';
+  const searchType = selMode === 'case_number' ? 'case_number' : 'cnr';
   addToLocalQueue(text, tag, searchType);
   if (!continuousMode) stopCamera();
 }
@@ -406,22 +1119,53 @@ function playBeep() {
 }
 
 // ================================================================
-//  MANUAL SEND (reads tag from fileTag — same as QR)
+//  MANUAL SEND + CHECK IN DB (with Vehicle / Challan column radio)
 // ================================================================
+function getDefaultPrefixForMode(mode) {
+  if (mode === 'cnr') return DEFAULT_CNR_PREFIX;
+  if (mode === 'vehicle') return DEFAULT_VEHICLE_PREFIX;
+  if (mode === 'challan') return DEFAULT_CHALLAN_PREFIX;
+  return '';
+}
+
+function getPlaceholderForMode(mode) {
+  if (mode === 'case_number') return 'Case Number: 123/2026, 45/2025…';
+  if (mode === 'vehicle')     return 'Vehicle No.: UP60... (जैसे UP60U1234)';
+  if (mode === 'challan')     return 'Challan No.: UP... (20 अंकों का चालान नंबर)';
+  return 'CNR Number: UPBL04..., UPBL04… (comma se multiple)';
+}
+
+function applyManualMode(mode, forcePrefix = true) {
+  const inp = $('manualInput');
+  if (!inp) return;
+  const kbMode = (mode === 'vehicle') ? 'text' : 'numeric';
+  inp.inputMode = kbMode;
+  inp.setAttribute('inputmode', kbMode);
+  inp.placeholder = getPlaceholderForMode(mode);
+  if (!forcePrefix) return;
+  const cur = inp.value.trim().toUpperCase();
+  const isBarePrefix = !cur || DEFAULT_PREFIXES.includes(cur);
+  if (isBarePrefix) {
+    inp.value = getDefaultPrefixForMode(mode);
+    localStorage.removeItem('ca_manual_cnr');
+  }
+}
+
 $('manualSendBtn').addEventListener('click', async () => {
-  const raw        = $('manualInput').value.trim();
-  const tag        = $('fileTag').value.trim();
-  const searchType = document.querySelector('input[name="searchType"]:checked')?.value || 'cnr';
+  const raw          = $('manualInput').value.trim();
+  const tag          = $('fileTag').value.trim();
+  const selectedMode = document.querySelector('input[name="manualMode"]:checked')?.value || 'cnr';
+  const searchType   = selectedMode === 'case_number' ? 'case_number' : 'cnr';
 
-  if (!raw) { toast('⚠️ Input खाली है!', 'warn'); return; }
+  if (!raw || DEFAULT_PREFIXES.includes(raw.toUpperCase())) {
+    toast('⚠️ पूरा नंबर लिखें!', 'warn');
+    return;
+  }
 
-  // Split by comma, trim each, remove empty
   const items = raw.split(',').map(s => s.trim()).filter(Boolean);
-
   if (!items.length) { toast('⚠️ Valid input नहीं मिला।', 'warn'); return; }
 
-  // Validate Case Number format: Number/Year strictly
-  if (searchType === 'case_number') {
+  if (selectedMode === 'case_number') {
     const caseNumPattern = /^\d+\/\d{4}$/;
     const invalid = items.filter(i => !caseNumPattern.test(i));
     if (invalid.length) {
@@ -430,23 +1174,39 @@ $('manualSendBtn').addEventListener('click', async () => {
     }
   }
 
-  // Req 3: add to local queue
   items.forEach(item => addToLocalQueue(item, tag, searchType));
   const sent = items.length;
 
-  $('manualInput').value = '';
   localStorage.removeItem('ca_manual_cnr');
-  const label = searchType === 'case_number' ? 'Case Number' : 'CNR';
+  $('manualInput').value = getDefaultPrefixForMode(selectedMode);
+
+  const label = selectedMode === 'case_number' ? 'Case Number' : (selectedMode === 'vehicle' ? 'Vehicle No.' : (selectedMode === 'challan' ? 'Challan No.' : 'CNR'));
   $('manualOk').textContent = `✅ ${sent} ${label}(s) queued`;
   $('manualOk').classList.add('show');
   setTimeout(() => $('manualOk').classList.remove('show'), 3000);
 });
+
+$('manualCheckDbBtn')?.addEventListener('click', async () => {
+  const raw = $('manualInput').value.trim();
+  if (!raw || DEFAULT_PREFIXES.includes(raw.toUpperCase())) {
+    toast('⚠️ डेटाबेस में खोजने के लिए पूरा Vehicle No. या Challan No. लिखें!', 'warn', 3000);
+    return;
+  }
+  const selectedMode = document.querySelector('input[name="manualMode"]:checked')?.value || '';
+  const dbCol = (selectedMode === 'vehicle' || selectedMode === 'challan') ? selectedMode : null;
+  const firstItem = raw.split(',')[0].trim();
+  await runDbLookupAndShow(firstItem, 'manual', dbCol);
+});
+
 $('manualClearBtn').addEventListener('click', () => {
   $('manualInput').value = '';
   localStorage.removeItem('ca_manual_cnr');
+  const card = $('manualDbResultCard');
+  if (card) card.style.display = 'none';
+  lastManualDbMatchedRows = [];
+  $('manualInput').focus();
 });
 
-// Req 4: Clear local queue
 $('clearLocalQueueBtn').addEventListener('click', () => {
   if (!localPendingQueue.length) { toast('Queue empty.', 'warn'); return; }
   if (!confirm(localPendingQueue.length + ' items clear karein?')) return;
@@ -454,69 +1214,128 @@ $('clearLocalQueueBtn').addEventListener('click', () => {
   toast('Queue cleared.', 'warn', 2500);
 });
 
-// Sync to PC — pushes localPendingQueue to Firebase session path
-$('syncToPCBtn').addEventListener('click', async () => {
-  // Guard checks
+// ================================================================
+//  ATOMIC BATCH SYNC TO PC (1 single round-trip + 10s timeout)
+// ================================================================
+async function pushLocalQueueBatch(isAuto = false) {
+  if (isSyncing) {
+    pendingResync = true;
+    return { ok: false, reason: 'busy' };
+  }
   if (!activeSession) {
-    toast('❌ Pehle PC ka Pairing QR scan karein!', 'err', 4000);
-    // Switch to QR tab so user can scan
-    document.querySelector('.tab-btn[data-tab="qr"]')?.click();
-    return;
+    if (!isAuto) {
+      toast('❌ Pehle PC ka Pairing QR scan karein!', 'err', 4000);
+      document.querySelector('.tab-btn[data-tab="qr"]')?.click();
+    }
+    return { ok: false, reason: 'no_session' };
   }
   if (!localPendingQueue.length) {
-    toast('⚠️ Queue mein koi item nahi hai.', 'warn', 3000); return;
-  }
-  if (!fbReady || !db) {
-    toast('❌ Firebase ready nahi hai. Settings check karein.', 'err', 4000); return;
+    if (!isAuto) toast('⚠️ Queue mein koi item nahi hai.', 'warn', 3000);
+    return { ok: false, reason: 'empty' };
   }
   if (!navigator.onLine) {
-    toast('📴 Internet nahi hai.', 'warn', 3000); return;
+    if (!isAuto) toast('📴 Internet nahi hai.', 'warn', 3000);
+    return { ok: false, reason: 'offline' };
   }
 
+  isSyncing = true;
+  pendingResync = false;
+  const toSend = [...localPendingQueue];
+  const queuePath = '/queues/' + activeSession;
+  const now = Date.now();
+  const enrichedItems = toSend.map(item => ({
+    ...item,
+    formattedTime: item.formattedTime || new Date().toLocaleString('en-IN', {
+      timeZone:'Asia/Kolkata', hour12:true,
+    }),
+    synced_at: now,
+    ...(isAuto ? { auto_synced: true } : {}),
+  }));
+
+  let transport = 'push';
+  try {
+    if (fbReady && db && fbConnected) {
+      try {
+        const sessionRef = db.ref(queuePath);
+        await withTimeout(
+          Promise.all(enrichedItems.map(item => sessionRef.push(item))),
+          4500,
+          'WebSocket timeout'
+        );
+      } catch (wsErr) {
+        console.warn('[PWA] WebSocket push slow/failed, switching to instant REST:', wsErr.message);
+        transport = 'rest';
+        await Promise.all(enrichedItems.map(item => restPushToPath(queuePath, item)));
+      }
+    } else {
+      transport = 'rest';
+      if (fbReady && db) reconnectFirebase();
+      await Promise.all(enrichedItems.map(item => restPushToPath(queuePath, item)));
+    }
+
+    localPendingQueue = localPendingQueue.slice(toSend.length);
+    lqSave();
+
+    const urgentCount = enrichedItems.filter(x => x.isUrgent).length;
+    if (urgentCount === toSend.length) {
+      toast(`⚡ Urgent: ${toSend.length} item(s) तुरंत PC को भेजे गए!`, 'ok', 3500);
+    } else if (urgentCount > 0) {
+      toast(`✅ ${toSend.length} items भेजे गए (⚡ ${urgentCount} Urgent)!`, 'ok', 3500);
+    } else {
+      toast(`✅ ${toSend.length} items PC को भेजे गए!`, 'ok', 3500);
+    }
+    console.log(`[PWA] Synced ${toSend.length} items via ${transport} to ${queuePath}`);
+    return { ok: true, count: toSend.length, transport };
+  } catch (err) {
+    console.error('[PWA] Instant sync error:', err.message);
+    toast('❌ Sync failed: ' + err.message, 'err', 4500);
+    return { ok: false, error: err };
+  } finally {
+    isSyncing = false;
+    if (pendingResync && localPendingQueue.length) {
+      pendingResync = false;
+      setTimeout(() => { pushLocalQueueBatch(isAuto); }, 80);
+    }
+  }
+}
+
+$('syncToPCBtn').addEventListener('click', async () => {
   const btn = $('syncToPCBtn');
   btn.disabled = true; btn.textContent = '⏳ Syncing...';
-
-  let sent = 0;
   try {
-    const sessionRef = db.ref('/queues/' + activeSession);
-    // Send each item with IST timestamp added
-    for (const item of localPendingQueue) {
-      const enriched = {
-        ...item,
-        formattedTime: item.formattedTime || new Date().toLocaleString('en-IN',{
-          timeZone:'Asia/Kolkata', hour12:true,
-        }),
-        synced_at: Date.now(),
-      };
-      await sessionRef.push(enriched);
-      sent++;
-    }
-    lqClear();
-    toast('✅ ' + sent + ' items PC ko bheje gaye!', 'ok', 3500);
-    console.log('[PWA] Synced', sent, 'items to /queues/' + activeSession);
-  } catch(err) {
-    // Items already pushed partially — don't clear queue
-    toast('❌ Sync failed (' + sent + '/' + localPendingQueue.length + '): ' + err.message, 'err', 5000);
-    console.error('[PWA] Sync error:', err.message);
+    await pushLocalQueueBatch(false);
   } finally {
     btn.disabled = false; btn.textContent = '📤 Sync to PC';
   }
 });
 
-// Update placeholder when searchType changes
-document.querySelectorAll('input[name="searchType"]').forEach(r => {
+// Single mutually-exclusive radio group: CNR, Case Number, Vehicle No., Challan No.
+document.querySelectorAll('input[name="manualMode"]').forEach(r => {
   r.addEventListener('change', () => {
-    const isCN = r.value === 'case_number';
-    $('manualInput').placeholder = isCN
-      ? 'Case Number: 123/2026, 45/2025…'
-      : 'CNR Number: UPBL01..., UPBL02… (comma se multiple)';
+    try { localStorage.setItem(PREFIX_MODE_KEY, r.value); } catch (_) {}
+    applyManualMode(r.value, true);
   });
 });
+
 $('manualInput').addEventListener('input', () => {
-  // Persist as user types — survives app reload
-  const val = $('manualInput').value;
-  if (val) localStorage.setItem('ca_manual_cnr', val);
-  else     localStorage.removeItem('ca_manual_cnr');
+  const inp = $('manualInput');
+  const selectedMode = document.querySelector('input[name="manualMode"]:checked')?.value || 'cnr';
+  if (selectedMode === 'vehicle') {
+    const start = inp.selectionStart;
+    const end   = inp.selectionEnd;
+    const upVal = inp.value.toUpperCase();
+    if (inp.value !== upVal) {
+      inp.value = upVal;
+      try { inp.setSelectionRange(start, end); } catch (_) {}
+    }
+  }
+  const val = inp.value;
+  const upper = val.trim().toUpperCase();
+  if (val && !DEFAULT_PREFIXES.includes(upper)) {
+    localStorage.setItem('ca_manual_cnr', val);
+  } else {
+    localStorage.removeItem('ca_manual_cnr');
+  }
 });
 $('manualInput').addEventListener('keydown', e => {
   if (e.key === 'Enter') $('manualSendBtn').click();
@@ -524,35 +1343,63 @@ $('manualInput').addEventListener('keydown', e => {
 
 // ================================================================
 //  OCR + CROPPER.JS WORKFLOW
-//  Flow: image selected/captured → Crop Modal → Crop & Scan
-//        → runOCR(dataUrl) → regex → addToLocalQueue()
 // ================================================================
-let ocrWorker  = null;
-let cropperInst = null; // active Cropper.js instance
+let ocrWorker     = null;
+let ocrWorkerInit = null;
+let cropperInst   = null;
 
-// ── Helper: open crop modal with a File or dataURL ────────────────
+async function ensureOcrWorker(onProgress) {
+  if (ocrWorker) return ocrWorker;
+  if (typeof Tesseract === 'undefined') {
+    throw new Error('Tesseract OCR अभी लोड हो रहा है, कृपया कुछ सेकंड बाद पुनः प्रयास करें।');
+  }
+  if (!ocrWorkerInit) {
+    ocrWorkerInit = (async () => {
+      const worker = await Tesseract.createWorker('eng', 1, {
+        logger: m => {
+          if (typeof onProgress === 'function') onProgress(m);
+        },
+      });
+      try {
+        await worker.setParameters({
+          tessedit_char_whitelist: OCR_WHITELIST,
+          preserve_interword_spaces: '1',
+        });
+      } catch (_) {}
+      ocrWorker = worker;
+      return worker;
+    })().catch(err => {
+      ocrWorkerInit = null;
+      throw err;
+    });
+  }
+  return ocrWorkerInit;
+}
+
 function openCropModal(src) {
+  if (typeof Cropper === 'undefined') {
+    toast('Cropper library लोड हो रही है, कृपया कुछ सेकंड बाद प्रयास करें।', 'warn', 3000);
+    return;
+  }
   const img = $('cropperImg');
   img.src = src;
   $('cropModalOverlay').classList.add('show');
 
-  // Destroy any previous cropper instance
   if (cropperInst) { cropperInst.destroy(); cropperInst = null; }
 
-  // Wait for img to load before initialising Cropper
   img.onload = () => {
     cropperInst = new Cropper(img, {
-      viewMode   : 1,       // restrict crop box inside canvas
-      dragMode   : 'none',  // v9: no accidental new box / image drag — the box itself is moved & resized
-      autoCropArea: 0.8,    // leaves a margin so every edge / corner handle is reachable
+      viewMode   : 1,
+      dragMode   : 'none',
+      autoCropArea: 0.8,
       cropBoxMovable  : true,
-      cropBoxResizable: true,   // all 4 sides + 4 corners (big touch handles — see CSS)
+      cropBoxResizable: true,
       toggleDragModeOnDblclick: false,
       movable    : false,
-      zoomable   : true,    // pinch to zoom still works
+      zoomable   : true,
       zoomOnTouch: true,
       scalable   : false,
-      rotatable  : true,     // v10: ↻ Rotate 90° button
+      rotatable  : true,
       responsive : true,
       background : false,
       guides     : true,
@@ -562,14 +1409,17 @@ function openCropModal(src) {
 
 function closeCropModal() {
   if (cropperInst) { cropperInst.destroy(); cropperInst = null; }
+  const img = $('cropperImg');
+  if (img) img.src = '';
   $('cropModalOverlay').classList.remove('show');
 }
 
-// ── Wire both file inputs → open crop modal ───────────────────────
 function onImageSelected(file) {
   if (!file) return;
   $('ocrResultCard').style.display = 'none';
+  $('dbResultCard').style.display  = 'none';
   $('ocrPreview').classList.remove('show');
+  $('ocrPreview').src = '';
   const reader = new FileReader();
   reader.onload = e => openCropModal(e.target.result);
   reader.readAsDataURL(file);
@@ -577,7 +1427,7 @@ function onImageSelected(file) {
 
 $('ocrInput').addEventListener('change', e => {
   onImageSelected(e.target.files[0]);
-  e.target.value = ''; // reset so same file can be reselected
+  e.target.value = '';
 });
 
 $('ocrCamInput').addEventListener('change', e => {
@@ -585,38 +1435,31 @@ $('ocrCamInput').addEventListener('change', e => {
   e.target.value = '';
 });
 
-// ── v10: ↻ Rotate 90° (fix landscape documents BEFORE Crop & Scan) ──
 $('cropRotateBtn').addEventListener('click', () => { if (cropperInst) cropperInst.rotate(90); });
 
-// ── Cancel: close modal, reset inputs ────────────────────────────
 $('cropCancelBtn').addEventListener('click', () => {
   closeCropModal();
   toast('Crop cancelled.', 'warn', 1500);
 });
 
-// ── Crop & Scan: extract cropped canvas → pass to Tesseract ───────
 $('cropScanBtn').addEventListener('click', () => {
   if (!cropperInst) return;
   $('cropScanBtn').disabled    = true;
   $('cropScanBtn').textContent = '⏳ Processing…';
   try {
-    // getCroppedCanvas returns a <canvas> — convert to dataURL
     const raw      = cropperInst.getCroppedCanvas({
-      maxWidth : 1000,      // v9: Auto-Resize — never hand Tesseract more than 1000 px wide
+      maxWidth : 1000,
       maxHeight: 4000,
       imageSmoothingEnabled: true,
       imageSmoothingQuality: 'high',
     });
-    const canvas   = ocrPreprocess(raw);   // v9: grayscale + contrast boost
+    const canvas   = ocrPreprocess(raw);
     const dataUrl  = canvas.toDataURL('image/png');
 
-    // Show the cropped image as preview
     $('ocrPreview').src = dataUrl;
     $('ocrPreview').classList.add('show');
 
     closeCropModal();
-
-    // Pass cropped dataUrl directly into existing Tesseract OCR function
     runOCR(dataUrl);
   } catch(err) {
     toast('Crop error: ' + err.message, 'err', 3000);
@@ -626,8 +1469,7 @@ $('cropScanBtn').addEventListener('click', () => {
   }
 });
 
-// ── v9: pre-processing (fast, Canvas only): downscale ≤1000 px → grayscale → percentile contrast stretch → S-curve (text goes dark, paper goes white) ──
-function ocrEnhancePixels(d) {                          // d = Uint8ClampedArray RGBA (modified in place) — pure, unit-testable
+function ocrEnhancePixels(d) {
   const n = d.length / 4, hist = new Uint32Array(256);
   for (let i = 0, p = 0; i < n; i++, p += 4) { const g = (d[p] * 299 + d[p + 1] * 587 + d[p + 2] * 114) / 1000 | 0; d[p] = d[p + 1] = d[p + 2] = g; hist[g]++; }
   let lo = 0, hi = 255, acc = 0; const cut = n * 0.02;
@@ -635,7 +1477,7 @@ function ocrEnhancePixels(d) {                          // d = Uint8ClampedArray
   acc = 0; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= cut) { hi = v; break; } }
   if (hi - lo < 16) { lo = Math.max(0, lo - 8); hi = Math.min(255, hi + 8); }
   const lut = new Uint8ClampedArray(256), span = Math.max(1, hi - lo);
-  for (let v = 0; v < 256; v++) { let t = Math.min(1, Math.max(0, (v - lo) / span)); t = t * t * (3 - 2 * t); t = t * t * (3 - 2 * t); lut[v] = Math.round(t * 255); }   // double smoothstep = strong contrast, no hard threshold (robust to uneven light)
+  for (let v = 0; v < 256; v++) { let t = Math.min(1, Math.max(0, (v - lo) / span)); t = t * t * (3 - 2 * t); t = t * t * (3 - 2 * t); lut[v] = Math.round(t * 255); }
   for (let p = 0; p < d.length; p += 4) { const g = lut[d[p]]; d[p] = d[p + 1] = d[p + 2] = g; d[p + 3] = 255; }
   return d;
 }
@@ -648,7 +1490,6 @@ function ocrPreprocess(src) {
 }
 const OCR_WHITELIST = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/-.';
 
-// ── v9: in-app camera — shutter goes STRAIGHT to the Crop screen (no OS "retake / OK" confirmation) ──
 let camStream = null;
 function stopCam() { if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; } const v = $('camVideo'); if (v) v.srcObject = null; $('camModalOverlay').classList.remove('show'); }
 async function openCam() {
@@ -658,14 +1499,13 @@ async function openCam() {
     return true;
   } catch (err) { stopCam(); return false; }
 }
-// v10: single entry point for "open the camera" (live camera, or the native camera input when live is unavailable)
 function openCamera() {
   if (camLiveFailed || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { $('ocrCamInput').click(); return Promise.resolve(false); }
   return openCam().then(ok => { if (!ok) { camLiveFailed = true; toast('Live camera नहीं खुला — phone का camera app खुलेगा', 'warn', 2500); $('ocrCamInput').click(); } return ok; });
 }
-let camLiveFailed = false;                                          // once the live camera fails (permission / no API) the native camera input is used
-$('ocrCamInput').addEventListener('click', e => {                  // intercept the label's file-picker click
-  if (camLiveFailed || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) return;      // fallback → native camera input
+let camLiveFailed = false;
+$('ocrCamInput').addEventListener('click', e => {
+  if (camLiveFailed || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) return;
   e.preventDefault();
   openCam().then(ok => { if (!ok) { camLiveFailed = true; toast('Live camera नहीं खुला — अब phone का camera app खुलेगा (दोबारा 📷 दबाएँ)', 'warn', 3000); } });
 });
@@ -674,84 +1514,160 @@ $('camShutterBtn').addEventListener('click', () => {
   const k = Math.min(1, 2048 / Math.max(v.videoWidth, v.videoHeight)), c = document.createElement('canvas');
   c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
   const url = c.toDataURL('image/jpeg', 0.92); stopCam();
-  $('ocrResultCard').style.display = 'none'; $('ocrPreview').classList.remove('show');
-  openCropModal(url);                                              // immediately → Crop UI, no confirmation step
+  $('ocrResultCard').style.display = 'none';
+  $('dbResultCard').style.display  = 'none';
+  $('ocrPreview').classList.remove('show'); $('ocrPreview').src = '';
+  openCropModal(url);
 });
 $('camCloseBtn').addEventListener('click', stopCam);
 document.addEventListener('visibilitychange', () => { if (document.hidden && camStream) stopCam(); });
 
-// ── v10: word chips ──
+function extractUpQuickItems(text) {
+  const upSet = new Set();
+  const upper = String(text || '').toUpperCase();
+  const rawWords = upper.split(/\s+/);
+  for (const w of rawWords) {
+    const clean = w.replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/g, '').replace(/[.\-]/g, '');
+    if (/^UP[A-Z0-9]{2,}/.test(clean)) {
+      upSet.add(clean);
+    }
+  }
+  const vehMatches = upper.match(/[A-Z]{2}[\s\-.]*\d{2}[\s\-.]*[A-Z]{1,2}[\s\-.]*\d{4}/g) || [];
+  vehMatches.forEach(m => upSet.add(normKey(m)));
+
+  const compact = upper.replace(/[\s\-.\n\r]/g, '');
+  const strictMatches = compact.match(/UP[A-Z]{2}[A-Z0-9]{2}\d{10}/g) || [];
+  strictMatches.forEach(m => upSet.add(m));
+
+  const challanMatches = compact.match(/UP\d{18}/g) || [];
+  challanMatches.forEach(m => upSet.add(m));
+  return upSet;
+}
+
+function renderQuickCnrButtons(upItems) {
+  const box = $('ocr-quick-cnr-box');
+  if (!box) return;
+  box.textContent = '';
+  if (!upItems || !upItems.size) {
+    box.style.display = 'none';
+    return;
+  }
+  box.style.display = 'flex';
+  upItems.forEach(val => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ocr-lightning-btn';
+    btn.textContent = '⚡ ' + val;
+    btn.title = isDbCheckOn() ? 'Tap to Search DB / Send' : '1-Tap Direct Send to Queue';
+    btn.addEventListener('click', () => {
+      if (isDbCheckOn() && (isVehicleNumber(val) || isChallan20(val))) {
+        $('ocrResultBox').value = val;
+        runDbLookupAndShow(val, 'ocr');
+        return;
+      }
+      const ocrTag = $('fileTag')?.value?.trim() || '';
+      addToLocalQueue(val, ocrTag, 'cnr');
+      btn.style.background = '#bbf7d0';
+      btn.style.borderColor = '#16a34a';
+      btn.style.color = '#14532d';
+      if ($('continuousCamera') && $('continuousCamera').checked) {
+        clearOcrUi();
+        setTimeout(openCamera, 250);
+      }
+    });
+    box.appendChild(btn);
+  });
+}
+
 function renderOcrChips(text) {
   const box = $('ocr-highlight-box'); if (!box) return;
   box.textContent = '';
-  const seen = new Set(), words = String(text || '').split(/\s+/).filter(w => /[A-Z0-9\u0900-\u097F]/i.test(w));
+  const seen = new Set();
+  const upper = String(text || '').toUpperCase();
+
+  const vehMatches = upper.match(/[A-Z]{2}[\s\-.]+\d{2}[\s\-.]+[A-Z]{1,2}[\s\-.]+\d{4}/g) || [];
+  vehMatches.forEach(m => {
+    const k = normKey(m);
+    if (!seen.has(k)) {
+      seen.add(k);
+      const s = document.createElement('span');
+      s.className = 'cnr-highlight';
+      s.dataset.cnr = k;
+      s.textContent = k;
+      box.appendChild(s);
+    }
+  });
+
+  const words = upper.split(/\s+/).filter(w => /[A-Z0-9\u0900-\u097F]/i.test(w));
   words.forEach(w => {
-    if (seen.has(w)) return; seen.add(w);                           // each distinct word once
+    if (seen.has(w)) return; seen.add(w);
     const s = document.createElement('span'); s.className = 'cnr-highlight'; s.dataset.cnr = w; s.textContent = w; box.appendChild(s);
   });
   if (!seen.size) { const em = document.createElement('em'); em.style.color = '#94a3b8'; em.textContent = 'कोई word नहीं मिला — दोबारा scan करें'; box.appendChild(em); }
 }
 
-// ── runOCR: accepts File OR dataURL string ────────────────────────
-// All OCR extraction + addToLocalQueue logic UNCHANGED below
+function clearOcrUi() {
+  $('ocrPreview').classList.remove('show');
+  $('ocrPreview').src = '';
+  $('ocrResultCard').style.display = 'none';
+  $('dbResultCard').style.display  = 'none';
+  $('ocrResultBox').value = '';
+  lastDbMatchedRows = [];
+  const hlBox = $('ocr-highlight-box');
+  if (hlBox) hlBox.innerHTML = '';
+  const qBox = $('ocr-quick-cnr-box');
+  if (qBox) { qBox.innerHTML = ''; qBox.style.display = 'none'; }
+  $('ocrInput').value = ''; $('ocrCamInput').value = '';
+  closeCropModal();
+}
+
 async function runOCR(source) {
   $('ocrProg').classList.add('show'); $('ocrBar').style.width = '0%';
   $('ocrProgLabel').textContent = 'Tesseract.js शुरू हो रहा है…';
   try {
-    if (!ocrWorker) {
-      ocrWorker = await Tesseract.createWorker('eng', 1, {
-        logger: m => {
-          if (m.status === 'recognizing text') {
-            $('ocrBar').style.width = Math.round(m.progress * 100) + '%';
-            $('ocrProgLabel').textContent = 'Recognizing… ' + Math.round(m.progress * 100) + '%';
-          } else if (m.status === 'loading tesseract core') {
-            $('ocrProgLabel').textContent = 'Core load हो रहा है…';
-          } else if (m.status === 'loading language traineddata') {
-            $('ocrProgLabel').textContent = 'Language data load हो रहा है…';
-          }
-        },
-      });
-      try { await ocrWorker.setParameters({ tessedit_char_whitelist: OCR_WHITELIST, preserve_interword_spaces: '1' }); } catch (_) {}   // v9: alphanumeric (+ / - .) only → no garbage symbols
-    }
+    const worker = await ensureOcrWorker(m => {
+      if (m.status === 'recognizing text') {
+        $('ocrBar').style.width = Math.round(m.progress * 100) + '%';
+        $('ocrProgLabel').textContent = 'Recognizing… ' + Math.round(m.progress * 100) + '%';
+      } else if (m.status === 'loading tesseract core') {
+        $('ocrProgLabel').textContent = 'Core load हो रहा है…';
+      } else if (m.status === 'loading language traineddata') {
+        $('ocrProgLabel').textContent = 'Language data load हो रहा है…';
+      }
+    });
     $('ocrProgLabel').textContent = 'Text पहचाना जा रहा है…';
     $('ocrBar').style.width = '30%';
 
-    // Tesseract accepts File, Blob, dataURL, or URL
-    const { data: { text: rawText, confidence } } = await ocrWorker.recognize(source);
-    const text = String(rawText || '').toUpperCase();   // v10: strict uppercase BEFORE chips / sandbox — no lowercase ever reaches the UI
+    const { data: { text: rawText, confidence } } = await worker.recognize(source);
+    const text = String(rawText || '').toUpperCase();
 
     $('ocrBar').style.width = '100%';
     $('ocrProgLabel').textContent = 'Done! Confidence: ' + Math.round(confidence) + '%';
-    const trimmed = text.trim() || '(कोई text नहीं मिला)';
-    $('ocrResultBox').value          = '';      // v10: sandbox stays EMPTY — the user taps the words he needs (chips below)
+    $('ocrResultBox').value          = '';
     $('ocrResultCard').style.display = 'block';
     setTimeout(() => $('ocrProg').classList.remove('show'), 1500);
     toast('OCR complete! Confidence: ' + Math.round(confidence) + '%', 'ok', 3000);
 
-    // ── Multi-CNR extraction (UNCHANGED logic) ────────────────────
-    const cleaned = text.replace(/[\s\-]/g, '').toUpperCase();
-    const foundCNRs = new Set();
-
-    // Logic 1: strict 16-digit UPBL CNRs
-    const strictMatches = cleaned.match(/UPBL[A-Z0-9]{2}\d{10}/g) || [];
-    strictMatches.forEach(m => foundCNRs.add(m));
-
-    // Logic 2: fallback 12-char → prepend UPBL
-    let remainder = cleaned;
-    foundCNRs.forEach(c => { remainder = remainder.replace(c, ''); });
-    const fallbackMatches = remainder.match(/[A-Z0-9]{2}\d{10}/g) || [];
-    fallbackMatches.forEach(m => foundCNRs.add('UPBL' + m));
-
-    // v10 Tap-to-Add: every OCR word becomes a chip; tapping a chip APPENDS it (+ trailing space) to the sandbox
+    const upItems = extractUpQuickItems(text);
+    renderQuickCnrButtons(upItems);
     renderOcrChips(text);
 
-    if (foundCNRs.size > 0) {
-      console.log('[PWA] OCR CNRs auto-detected:', [...foundCNRs]);
-      toast(foundCNRs.size + ' CNR मिले — tap करें या "Send to Queue" दबाएं।', 'ok', 3500);
+    if (isDbCheckOn()) {
+      const autoMatch = [...upItems].find(x => isVehicleNumber(x) || isChallan20(x));
+      if (autoMatch) {
+        $('ocrResultBox').value = autoMatch;
+        await runDbLookupAndShow(autoMatch, 'ocr');
+      }
+    }
+
+    if (upItems.size > 0) {
+      console.log('[PWA] OCR UP items auto-detected:', [...upItems]);
+      toast(upItems.size + ' UP नंबर मिले — ⚡ या शब्द पर tap करें।', 'ok', 3500);
     } else {
-      console.log('[PWA] OCR: no CNR pattern found');
-      toast('OCR हो गया — highlighted terms tap करें या edit करके Send करें।', 'warn', 3000);
-    }  } catch(err) {
+      console.log('[PWA] OCR: no UP pattern found');
+      toast('OCR हो गया — शब्दों पर tap करें।', 'warn', 3000);
+    }
+  } catch(err) {
     $('ocrProgLabel').textContent = 'Error: ' + err.message;
     toast('OCR failed: ' + err.message, 'err');
     setTimeout(() => $('ocrProg').classList.remove('show'), 3000);
@@ -763,56 +1679,77 @@ $('ocrCopyBtn').addEventListener('click', () => {
   navigator.clipboard.writeText(t).then(() => toast('📋 Copied!', 'ok', 2000));
 });
 
-// v10 Tap-to-Add: tapping a word chip APPENDS that exact word (+ space) to the sandbox
 $('ocr-highlight-box').addEventListener('click', function(e) {
   const span = e.target.closest('.cnr-highlight');
   if (!span) return;
   const word = span.dataset.cnr || span.textContent || '';
   if (!word) return;
-  const box = $('ocrResultBox'); box.value = box.value + word + ' ';
-  box.scrollTop = box.scrollHeight;
+
+  const box = $('ocrResultBox');
   span.classList.add('tapped');
   setTimeout(function() { span.classList.remove('tapped'); }, 1200);
+
+  if (isDbCheckOn()) {
+    const clean = normKey(word);
+    box.value = clean || word;
+    runDbLookupAndShow(clean || word, 'ocr');
+    return;
+  }
+
+  const cur = box.value.trimEnd();
+  if (!cur) {
+    box.value = word;
+  } else if (cur.endsWith(',')) {
+    box.value = cur + ' ' + word;
+  } else {
+    box.value = cur + ', ' + word;
+  }
+  box.scrollTop = box.scrollHeight;
 });
 
-// New Feature 2: Send to Queue from OCR text
 $('ocrSendQueueBtn').addEventListener('click', () => {
   const text    = $('ocrResultBox').value.trim();
   const ocrTag  = $('fileTag')?.value?.trim() || '';
   if (!text) { toast('⚠️ Text box खाली है।', 'warn'); return; }
 
-  // v9: NO format validation — whatever is in the sandbox is sent (CNR, 20-char Challan, vehicle no., plain text). Only empty text is refused.
-  // One item per non-empty line (a single-line box = exactly one item); inner whitespace runs collapse to one space.
-  const items = text.split(/\r?\n/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const items = text.split(/[\r\n,]+/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
   if (!items.length) { toast('⚠️ Text box खाली है।', 'warn'); return; }
   items.forEach(it => addToLocalQueue(it, ocrTag, 'cnr'));
   toast('✅ ' + items.length + ' item queue में add हुए!', 'ok', 3000);
-  if ($('continuousCamera') && $('continuousCamera').checked) {      // v10 Continuous Scan Loop: clean the screen, reopen the camera straight away
-    $('ocrResultBox').value = ''; const hb = $('ocr-highlight-box'); if (hb) hb.textContent = '';
-    $('ocrResultCard').style.display = 'none'; $('ocrPreview').classList.remove('show');
+  if ($('continuousCamera') && $('continuousCamera').checked) {
+    clearOcrUi();
     setTimeout(openCamera, 250);
     return;
   }
   $('ocrResultBox').style.borderColor = 'var(--green)';
   setTimeout(() => { $('ocrResultBox').style.borderColor = ''; }, 2000);
 });
-$('ocrClearBtn').addEventListener('click', () => {
-  $('ocrPreview').classList.remove('show');
-  $('ocrResultCard').style.display = 'none';
-  $('ocrResultBox').value = '';
-  const hlBox = $('ocr-highlight-box');
-  if (hlBox) hlBox.innerHTML = '';
-  $('ocrInput').value = ''; $('ocrCamInput').value = '';
-  closeCropModal();
-});
+$('ocrClearBtn').addEventListener('click', clearOcrUi);
 
 // ================================================================
-//  SETTINGS — Firebase Config Save  (UNCHANGED)
+//  SETTINGS — CSV Upload & Clear + Firebase Config Save
 // ================================================================
-$('saveCfgBtn').addEventListener('click', () => {
+$('csvDbInput')?.addEventListener('change', e => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  importCsvFile(file);
+});
+
+$('clearCsvDbBtn')?.addEventListener('click', async () => {
+  const actualCount = await getActualIdbCount();
+  if (!actualCount) {
+    toast('Database पहले से खाली है।', 'warn', 2000);
+    return;
+  }
+  if (!confirm(`${actualCount.toLocaleString('en-IN')} records वाला CSV डेटाबेस हटाएँ?`)) return;
+  await clearCsvDatabase();
+  toast('🗑️ CSV Database हटा दिया गया।', 'warn', 2500);
+});
+
+$('saveCfgBtn').addEventListener('click', async () => {
   const url    = $('cfgUrl').value.trim();
   const apiKey = $('cfgApiKey').value.trim();
-  const prefix = $('cfgPath').value.trim() || '/automation';
+  const prefix = normalizePrefix($('cfgPath').value);
   const err    = $('cfgError'), ok = $('cfgOk');
   err.classList.remove('show'); ok.classList.remove('show');
 
@@ -825,18 +1762,18 @@ $('saveCfgBtn').addEventListener('click', () => {
   localStorage.setItem('ca_fb_url',    url);
   localStorage.setItem('ca_fb_apikey', apiKey);
   localStorage.setItem('ca_fb_prefix', prefix);
-  FB_URL = url; FB_APIKEY = apiKey; FB_PREFIX = prefix;
 
-  if (fbReady) { try { if(presenceRef) presenceRef.off(); } catch(_) {} fbReady = false; }
-  const success = initFirebase(url, apiKey, prefix);
+  const success = await initFirebase(url, apiKey, prefix, true);
   $('saveCfgBtn').textContent = '💾 Save & Connect'; $('saveCfgBtn').disabled = false;
 
   if (success) {
-    ok.textContent = '✅ Firebase connected!'; ok.classList.add('show');
-    $('cfgStatusLabel').textContent = '🟢 Connected';
+    ok.textContent = '✅ Firebase configured — connecting…'; ok.classList.add('show');
+    $('cfgStatusLabel').textContent = '🟡 Connecting…';
     $('cfgUrlDisplay').textContent  = url;
+    startConnectionListener();
     startPresenceListener();
-    toast('✅ Firebase connected!', 'ok', 3000);
+    startAppControlListener();
+    toast('✅ Firebase reconnected!', 'ok', 3000);
     setTimeout(() => ok.classList.remove('show'), 3000);
   } else {
     err.textContent = '❌ Firebase init failed.'; err.classList.add('show');
@@ -844,8 +1781,17 @@ $('saveCfgBtn').addEventListener('click', () => {
   }
 });
 
+$('reconnectFbBtn')?.addEventListener('click', () => {
+  if (!fbReady || !db) {
+    toast('❌ Firebase initialized नहीं है। Settings से Save & Connect करें।', 'err', 3000);
+    return;
+  }
+  reconnectFirebase();
+  toast('🔄 Firebase reconnect किया जा रहा है…', 'ok', 2000);
+});
+
 // ================================================================
-//  sendToPC  (UNCHANGED — core Firebase logic)
+//  sendToPC (with timeout & offline fallback)
 // ================================================================
 async function sendToPC(cnr, tag, searchType = 'cnr') {
   if (!cnr?.trim()) { toast('⚠️ Input खाली है।', 'warn'); return; }
@@ -853,7 +1799,7 @@ async function sendToPC(cnr, tag, searchType = 'cnr') {
   const payload = {
     cnr          : cnr.trim().toUpperCase(),
     tag          : tag || '',
-    searchType   : searchType || 'cnr',   // 'cnr' or 'case_number'
+    searchType   : searchType || 'cnr',
     timestamp    : Date.now(),
     formattedTime: new Date().toLocaleString('en-IN', {
       timeZone: 'Asia/Kolkata',
@@ -862,7 +1808,7 @@ async function sendToPC(cnr, tag, searchType = 'cnr') {
     status       : 'pending',
     source       : 'pwa',
   };
-  if (isUrgentOn()) payload.isUrgent = true;   // appended only
+  if (isUrgentOn()) payload.isUrgent = true;
 
   if (!fbReady || !db) {
     saveToOfflineQueue(payload);
@@ -876,7 +1822,15 @@ async function sendToPC(cnr, tag, searchType = 'cnr') {
   }
   try {
     const targetPath = pcOnline ? FB_PATH().cnrQueue : FB_PATH().pendingScans;
-    await db.ref(targetPath).push(payload);
+    if (fbConnected) {
+      try {
+        await withTimeout(db.ref(targetPath).push(payload), 4500, 'WebSocket timeout');
+      } catch (_) {
+        await restPushToPath(targetPath, payload);
+      }
+    } else {
+      await restPushToPath(targetPath, payload);
+    }
     if (pcOnline) {
       toast(`✅ PC को भेजा: ${payload.cnr}`, 'ok', 2500);
     } else {
@@ -884,13 +1838,14 @@ async function sendToPC(cnr, tag, searchType = 'cnr') {
     }
   } catch (err) {
     saveToOfflineQueue(payload);
+    reconnectFirebase();
     toast(`❌ Firebase error — offline save: ${payload.cnr}`, 'err', 4000);
     console.error('[PWA] Firebase push failed:', err.message);
   }
 }
 
 // ================================================================
-//  OFFLINE QUEUE  (UNCHANGED)
+//  OFFLINE QUEUE (Atomic batch + timeout)
 // ================================================================
 function saveToOfflineQueue(payload) {
   try {
@@ -903,21 +1858,31 @@ function saveToOfflineQueue(payload) {
 }
 
 async function syncOfflineQueue() {
-  if (!fbReady || !db) return;
+  if (!fbReady || !db || !navigator.onLine) return;
   try {
     const raw = localStorage.getItem('offline_queue');
     if (!raw) return;
     const queue = JSON.parse(raw);
     if (!queue.length) return;
     toast(`🔄 ${queue.length} offline items sync हो रहे हैं…`, 'ok', 3000);
-    const ref = db.ref(FB_PATH().pendingScans);
-    for (const item of queue) {
-      await ref.push({ ...item, synced_at: Date.now() });
+    const targetPath = FB_PATH().pendingScans;
+    const now = Date.now();
+    const enriched = queue.map(item => ({ ...item, synced_at: now }));
+    if (fbConnected) {
+      try {
+        const ref = db.ref(targetPath);
+        await withTimeout(Promise.all(enriched.map(item => ref.push(item))), 4500, 'WebSocket timeout');
+      } catch (_) {
+        await Promise.all(enriched.map(item => restPushToPath(targetPath, item)));
+      }
+    } else {
+      await Promise.all(enriched.map(item => restPushToPath(targetPath, item)));
     }
     localStorage.removeItem('offline_queue');
     updateOfflineQueueBadge(0);
     toast(`✅ ${queue.length} items synced!`, 'ok', 3000);
   } catch(err) {
+    reconnectFirebase();
     toast('❌ Sync failed — try again.', 'err', 3000);
     console.error('[PWA] syncOfflineQueue error:', err.message);
   }
@@ -934,53 +1899,41 @@ function updateOfflineQueueBadge(count) {
 
 window.addEventListener('online', () => {
   toast('🌐 Internet मिला — sync शुरू हो रही है…', 'ok', 2000);
-  setTimeout(() => { syncOfflineQueue(); autoSyncLocalQueue(); }, 1200);
+  reconnectFirebase();
+  setTimeout(() => { syncOfflineQueue(); autoSyncLocalQueue(); }, 1000);
 });
 window.addEventListener('offline', () => {
+  fbConnected = false;
+  updatePcStatus('offline', null);
+  const statusLbl = $('cfgStatusLabel');
+  if (statusLbl) statusLbl.textContent = '🔴 Offline';
   toast('📴 Internet नहीं है — Offline Mode।', 'warn', 4000);
 });
 
-// Fix 5: Auto-sync localPendingQueue when internet restored
 async function autoSyncLocalQueue() {
-  if (!activeSession)                { console.log('[PWA] autoSync: no session'); return; }
-  if (!fbReady || !db)               { console.log('[PWA] autoSync: Firebase not ready'); return; }
-  if (!localPendingQueue.length)     { console.log('[PWA] autoSync: queue empty'); return; }
-  if (!navigator.onLine)             { console.log('[PWA] autoSync: offline'); return; }
-  console.log('[PWA] autoSync:', localPendingQueue.length, 'items...');
-  const sessionRef = db.ref('/queues/' + activeSession);
-  const toSend = [...localPendingQueue];
-  let sent = 0;
-  try {
-    for (const item of toSend) {
-      await sessionRef.push({
-        ...item,
-        formattedTime: item.formattedTime || new Date().toLocaleString('en-IN',{
-          timeZone:'Asia/Kolkata', hour12:false }),
-        synced_at: Date.now(), auto_synced: true,
-      });
-      sent++;
-    }
-    lqClear();
-    toast('✅ Auto-sync: ' + sent + ' items PC को भेजे गए!', 'ok', 3500);
-  } catch(err) {
-    console.error('[PWA] autoSync error:', err.message);
-    toast('⚠️ Auto-sync failed (' + sent + '/' + toSend.length + ')', 'warn', 4000);
-  }
+  return pushLocalQueueBatch(true);
 }
 
 document.getElementById('syncNowBtn')?.addEventListener('click', async () => {
   const btn = $('syncNowBtn');
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Syncing…'; }
   await syncOfflineQueue();
-  if (btn) { btn.disabled = false; btn.textContent = '🔄 Sync Offline Queue Now'; }
+  if (btn) { btn.disabled = false; btn.textContent = '🔄 Sync Offline Firebase Queue'; }
 });
 
 // ================================================================
-//  VISIBILITY — stop camera in background
+//  VISIBILITY — pause camera in background, reconnect Firebase on resume
 // ================================================================
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && scannerRunning) {
-    stopCamera(); toast('📷 Camera paused.', 'warn', 2000);
+  if (document.hidden) {
+    if (scannerRunning) {
+      stopCamera(); toast('📷 Camera paused.', 'warn', 2000);
+    }
+  } else {
+    if (fbReady && db && navigator.onLine) {
+      if (!fbConnected) reconnectFirebase();
+      setTimeout(() => { autoSyncLocalQueue(); }, 600);
+    }
   }
 });
 
@@ -988,78 +1941,102 @@ document.addEventListener('visibilitychange', () => {
 //  BOOT
 // ================================================================
 async function boot() {
-  showLoading('Loading…');
-
-  FB_URL    = localStorage.getItem('ca_fb_url')    || FB_DEFAULTS.url;
-  FB_APIKEY = localStorage.getItem('ca_fb_apikey') || FB_DEFAULTS.apiKey;
-  FB_PREFIX = localStorage.getItem('ca_fb_prefix') || '/automation';
-  if (!localStorage.getItem('ca_fb_url'))    localStorage.setItem('ca_fb_url',    FB_URL);
-  if (!localStorage.getItem('ca_fb_apikey')) localStorage.setItem('ca_fb_apikey', FB_APIKEY);
-
-  $('cfgUrl').value    = FB_URL;
-  $('cfgApiKey').value = FB_APIKEY;
-  $('cfgPath').value   = FB_PREFIX;
-
-  if (FB_URL) {
-    $('loadingTxt').textContent = 'Firebase connect हो रहा है…';
-    const ok = initFirebase(FB_URL, FB_APIKEY, FB_PREFIX);
-    if (ok) {
-      $('cfgStatusLabel').textContent = '🟢 Connected';
-      $('cfgUrlDisplay').textContent  = FB_URL;
-      startPresenceListener();
-    } else {
-      $('cfgStatusLabel').textContent = '🔴 Config error';
-      toast('⚠️ Firebase init failed. Settings में URL check करें।', 'warn', 5000);
-    }
-  } else {
-    updatePcStatus('offline', null);
-  }
-
-  // Check offline queue
   try {
-    const raw = localStorage.getItem('offline_queue');
-    if (raw) {
-      const q = JSON.parse(raw);
-      if (q.length) updateOfflineQueueBadge(q.length);
+    requestPersistentStorage();
+
+    FB_URL    = localStorage.getItem('ca_fb_url')    || FB_DEFAULTS.url;
+    FB_APIKEY = localStorage.getItem('ca_fb_apikey') || FB_DEFAULTS.apiKey;
+    FB_PREFIX = normalizePrefix(localStorage.getItem('ca_fb_prefix') || '/automation');
+    if (!localStorage.getItem('ca_fb_url'))    localStorage.setItem('ca_fb_url',    FB_URL);
+    if (!localStorage.getItem('ca_fb_apikey')) localStorage.setItem('ca_fb_apikey', FB_APIKEY);
+
+    $('cfgUrl').value    = FB_URL;
+    $('cfgApiKey').value = FB_APIKEY;
+    $('cfgPath').value   = FB_PREFIX;
+
+    try {
+      const raw = localStorage.getItem('offline_queue');
+      if (raw) {
+        const q = JSON.parse(raw);
+        if (q.length) updateOfflineQueueBadge(q.length);
+      }
+    } catch(_) {}
+
+    const savedCaseType = localStorage.getItem('ca_case_type') || 'manual';
+    const savedTag      = localStorage.getItem('ca_last_tag')  || '';
+
+    const radio = document.querySelector(`input[name="caseType"][value="${savedCaseType}"]`);
+    if (radio) radio.checked = true;
+
+    updateTagList();
+    if (savedTag) {
+      $('fileTag').value = savedTag;
+      $('activeTagLabel').textContent = savedTag;
     }
-  } catch(_) {}
+    renderQuickTagChips();
 
-  // Restore last selected case type and tag from localStorage
-  const savedCaseType = localStorage.getItem('ca_case_type') || 'manual';
-  const savedTag      = localStorage.getItem('ca_last_tag')  || '';
+    const activePrefixMode = localStorage.getItem(PREFIX_MODE_KEY) || 'cnr';
+    const modeRadio = document.querySelector(`input[name="manualMode"][value="${activePrefixMode}"]`);
+    if (modeRadio) modeRadio.checked = true;
 
-  // Set the correct radio button
-  const radio = document.querySelector(`input[name="caseType"][value="${savedCaseType}"]`);
-  if (radio) radio.checked = true;
+    const savedManualCNR = localStorage.getItem('ca_manual_cnr') || '';
+    if ($('manualInput')) {
+      applyManualMode(activePrefixMode, false);
+      if (savedManualCNR && !DEFAULT_PREFIXES.includes(savedManualCNR.trim().toUpperCase())) {
+        $('manualInput').value = savedManualCNR;
+      } else {
+        $('manualInput').value = getDefaultPrefixForMode(activePrefixMode);
+      }
+    }
 
-  // Build datalist for saved case type, then restore tag
-  updateTagList();
-  if (savedTag) {
-    $('fileTag').value = savedTag;
-    $('activeTagLabel').textContent = savedTag;
+    lqLoad();
+    loadSession();
+    syncCsvStatsFromIDB();
+    getOrCreateDeviceId();
+
+    if (FB_URL) {
+      $('cfgStatusLabel').textContent = '🟡 Connecting…';
+      $('cfgUrlDisplay').textContent  = FB_URL;
+      const ok = await initFirebase(FB_URL, FB_APIKEY, FB_PREFIX);
+      if (ok) {
+        startConnectionListener();
+        startPresenceListener();
+        startAppControlListener();
+      } else {
+        $('cfgStatusLabel').textContent = '🔴 Config error';
+        updatePcStatus('offline', null);
+        toast('⚠️ Firebase init failed. Settings में URL check करें।', 'warn', 5000);
+      }
+    } else {
+      updatePcStatus('offline', null);
+    }
+  } finally {
+    hideLoading();
   }
-
-  // Fix 1: restore manual CNR input if user had typed it
-  const savedManualCNR = localStorage.getItem('ca_manual_cnr') || '';
-  if (savedManualCNR && $('manualInput')) {
-    $('manualInput').value = savedManualCNR;
-  }
-
-  lqLoad();
-  loadSession();
-
-  hideLoading();
 }
 
 boot();
 
-
 // ⚡ Urgent Mode toggles
 initUrgentToggles();
 
-// v10: sticky "Continuous Scan Loop" toggle (localStorage)
+// Sticky "Continuous Scan Loop" toggle
 (function initContinuousToggle() {
   const cb = $('continuousCamera'); if (!cb) return;
   try { cb.checked = localStorage.getItem('continuousCameraState') === 'true'; } catch (_) { cb.checked = false; }
   cb.addEventListener('change', () => { try { localStorage.setItem('continuousCameraState', String(cb.checked)); } catch (_) {} });
+})();
+
+// Sticky "Vehicle / Challan DB Check" toggle
+(function initDbCheckToggle() {
+  const cb = $('dbCheckToggle'); if (!cb) return;
+  try { cb.checked = localStorage.getItem(DB_CHECK_KEY) === '1'; } catch (_) { cb.checked = false; }
+  cb.addEventListener('change', () => {
+    try { localStorage.setItem(DB_CHECK_KEY, cb.checked ? '1' : '0'); } catch (_) {}
+    if (!cb.checked) {
+      const card = $('dbResultCard');
+      if (card) card.style.display = 'none';
+    }
+    toast(cb.checked ? '🚗 DB Check ON — Tap करते ही Court व Challan दिखेगा' : 'DB Check OFF — सामान्य Comma (,) मोड', cb.checked ? 'ok' : 'warn', 2200);
+  });
 })();

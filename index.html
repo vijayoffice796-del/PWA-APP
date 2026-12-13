@@ -7,7 +7,7 @@
   <meta name="mobile-web-app-capable" content="yes"/>
   <meta name="apple-mobile-web-app-capable" content="yes"/>
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
-  <title>Court Automation</title>
+  <title>Court Automation · PWA Scanner by Vijay</title>
   <link rel="manifest" href="manifest.json"/>
   <link rel="apple-touch-icon" href="icons/icon180.png"/>
   <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png"/>
@@ -22,13 +22,13 @@
   <!-- Cropper.js CSS -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.css"/>
 
-  <!-- Deferred non-blocking scripts (cache-busted app.js?v=5) -->
+  <!-- Deferred non-blocking scripts (cache-busted app.js?v=12) -->
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js" defer></script>
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.0.3/dist/tesseract.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.js" defer></script>
-  <script src="app.js?v=5" defer></script>
+  <script src="app.js?v=12" defer></script>
 
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -67,6 +67,17 @@
       border-top-color:#fff; border-radius:50%; animation:spin .8s linear infinite; }
     .loading-txt { color:#fff; font-size:14px; font-weight:600; }
 
+    /* ── REMOTE DISABLED / MAINTENANCE OVERLAY ── */
+    #appDisabledOverlay {
+      position:fixed; inset:0; background:rgba(15,23,42,.96);
+      display:none; flex-direction:column; align-items:center; justify-content:center;
+      z-index:10000; padding:24px; text-align:center; color:#fff; gap:12px;
+    }
+    #appDisabledOverlay.show { display:flex; }
+    .disabled-icon { font-size:52px; }
+    .disabled-title { font-size:18px; font-weight:800; color:#f87171; }
+    .disabled-msg { font-size:13px; color:#cbd5e1; max-width:340px; line-height:1.6; }
+
     /* ── TOAST ── */
     #toast {
       position:fixed; bottom:calc(72px + env(safe-area-inset-bottom,0px));
@@ -91,7 +102,7 @@
     }
     .app-header-left { display:flex; align-items:center; gap:8px; }
     .app-title { font-size:15px; font-weight:800; line-height:1.2; }
-    .app-sub   { font-size:10px; color:#c7d2fe; }
+    .app-sub   { font-size:10px; color:#c7d2fe; font-weight:600; }
     .scan-count {
       display:inline-flex; align-items:center; gap:5px; font-size:11px;
       font-weight:600; padding:4px 10px; border-radius:20px;
@@ -170,7 +181,9 @@
     .btn-red-soft { background:#fee2e2; color:var(--red); }
     .btn-dark     { background:var(--slate-700); color:#fff; }
     .btn-orange   { background:var(--orange);  color:#fff; }
+    .btn-teal     { background:#0d9488; color:#fff; }
     .btn-sm       { padding:7px 12px; font-size:12px; }
+    .btn-xs       { padding:5px 9px; font-size:11px; border-radius:7px; }
 
     /* ── QUICK TAG CHIPS ── */
     .quick-tag-chip {
@@ -226,6 +239,13 @@
     .ct-radio.active-manual   { border-color:var(--indigo);  background:var(--indigo-lt);  color:var(--indigo); }
     .ct-radio.active-civil    { border-color:#0891b2;         background:#ecfeff;            color:#0e7490; }
     .ct-radio.active-criminal { border-color:#dc2626;         background:#fef2f2;            color:#dc2626; }
+
+    /* ── DB SEARCH COLUMN RADIO BOX ── */
+    .db-col-row {
+      display:flex; gap:10px; align-items:center; padding:8px 10px;
+      background:#f0fdfa; border:1.5px solid #99f6e4; border-radius:9px;
+      margin-bottom:10px; flex-wrap:wrap;
+    }
 
     /* ── TAG DATALIST INPUT ── */
     .tag-input-wrap { margin-bottom:8px; }
@@ -313,6 +333,46 @@
       padding:12px; font-size:12px; font-family:monospace; line-height:1.6; color:var(--slate-700);
       max-height:160px; overflow-y:auto; display:none; white-space:pre-wrap; word-break:break-word; }
     .ocr-result.show   { display:block; }
+
+    /* ── DB LOOKUP TABLE ── */
+    .db-table-wrap {
+      overflow-x:auto; border:1px solid var(--slate-200); border-radius:8px;
+      margin-top:8px; background:#fff;
+    }
+    .db-table {
+      width:100%; border-collapse:collapse; font-size:11.5px; text-align:left;
+    }
+    .db-table th {
+      background:var(--slate-100); color:var(--slate-700); font-weight:700;
+      padding:8px 8px; border-bottom:1.5px solid var(--slate-200); white-space:nowrap;
+    }
+    .db-table td {
+      padding:8px 8px; border-bottom:1px solid var(--slate-100); vertical-align:middle;
+      color:var(--slate-800);
+    }
+    .db-table tr:last-child td { border-bottom:none; }
+    .db-table .mono { font-family:monospace; font-weight:700; font-size:11px; word-break:break-all; }
+    .db-badge {
+      display:inline-flex; align-items:center; gap:4px; padding:3px 9px;
+      border-radius:14px; font-size:11px; font-weight:700;
+    }
+    .db-badge.found { background:var(--green-lt); color:var(--green); }
+    .db-badge.empty { background:#fee2e2; color:var(--red); }
+
+    /* ── CSV UPLOAD IN SETTINGS ── */
+    .csv-upload-btn {
+      display:flex; align-items:center; justify-content:center; gap:8px;
+      width:100%; padding:12px 16px; border-radius:10px;
+      background:var(--indigo); color:#fff; font-size:13px; font-weight:700;
+      cursor:pointer; text-align:center; transition:all .15s;
+    }
+    .csv-upload-btn:active { transform:scale(.98); background:var(--indigo-dk); }
+    .csv-upload-btn input  { display:none; }
+    .csv-stats-box {
+      background:var(--slate-50); border:1px solid var(--slate-200);
+      border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.7;
+      margin-bottom:10px; color:var(--slate-700);
+    }
 
     /* ── INFO ── */
     .info { border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.5; margin-bottom:10px; }
@@ -413,7 +473,7 @@
       color:var(--slate-700); word-break:break-all;
     }
     #ocr-highlight-box:empty::before {
-      content:'Highlighted terms यहाँ दिखेंगे — tap करें (comma से जुड़ेंगे)';
+      content:'Highlighted terms यहाँ दिखेंगे — tap करें';
       color:var(--slate-400); font-size:12px; font-style:italic;
     }
     .cnr-highlight {
@@ -455,6 +515,14 @@
   <div class="loading-txt" id="loadingTxt">Initializing…</div>
 </div>
 
+<!-- REMOTE UP/DOWN OVERLAY -->
+<div id="appDisabledOverlay">
+  <div class="disabled-icon">⛔</div>
+  <div class="disabled-title">App Paused by Admin</div>
+  <div class="disabled-msg" id="appDisabledMsg">यह ऐप अभी एडमिन द्वारा बंद किया गया है।</div>
+  <div style="font-size:11px;color:#64748b;margin-top:8px;">PWA Scanner by Vijay</div>
+</div>
+
 <!-- TOAST -->
 <div id="toast"></div>
 
@@ -467,7 +535,7 @@
       <span style="font-size:22px;">⚖️</span>
       <div>
         <div class="app-title">Court Automation</div>
-        <div class="app-sub">Mobile Scanner · PWA</div>
+        <div class="app-sub">PWA Scanner by Vijay</div>
       </div>
     </div>
     <div style="display:flex;align-items:center;">
@@ -591,22 +659,37 @@
         <div class="res-meta"  id="qrResultMeta"></div>
       </div>
 
-      <!-- ── MANUAL CNR / CASE NUMBER ENTRY ── -->
+      <!-- ── MANUAL CNR / CASE / VEHICLE / CHALLAN ENTRY ── -->
       <div class="card" style="margin-top:4px;">
         <div class="card-title">✍️ Manual Entry</div>
 
-        <!-- searchType radio: CNR / Case Number -->
-        <div style="display:flex;gap:10px;margin-bottom:10px;align-items:center;">
+        <!-- Original searchType radio: CNR Number / Case Number -->
+        <div style="display:flex;gap:10px;margin-bottom:8px;align-items:center;">
           <span style="font-size:11px;font-weight:600;color:var(--slate-500);">Search By:</span>
           <label style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;cursor:pointer;">
-            <input type="radio" name="searchType" id="stCNR" value="cnr" checked
+            <input type="radio" name="manualMode" id="stCNR" value="cnr"
               style="accent-color:var(--indigo);width:15px;height:15px;"/>
             CNR Number
           </label>
           <label style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;cursor:pointer;">
-            <input type="radio" name="searchType" id="stCase" value="case_number"
+            <input type="radio" name="manualMode" id="stCase" value="case_number"
               style="accent-color:var(--orange);width:15px;height:15px;"/>
             Case Number
+          </label>
+        </div>
+
+        <!-- DB Search Column Radio: Vehicle Number / Challan Number -->
+        <div class="db-col-row">
+          <span style="font-size:11px;font-weight:700;color:#0f766e;">DB Search:</span>
+          <label style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;cursor:pointer;color:#115e59;">
+            <input type="radio" name="manualMode" id="dbColVehicle" value="vehicle"
+              style="accent-color:#0d9488;width:15px;height:15px;"/>
+            🚗 Vehicle No.
+          </label>
+          <label style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;cursor:pointer;color:#115e59;">
+            <input type="radio" name="manualMode" id="dbColChallan" value="challan"
+              style="accent-color:#0d9488;width:15px;height:15px;"/>
+            📄 Challan No.
           </label>
         </div>
 
@@ -615,26 +698,38 @@
           <span style="font-weight:400;font-size:10px;color:#c2410c;">ON रहने तक हर scan PC पर तुरंत search होगा</span>
         </label>
 
-        <!-- Pre-filled with UPBL04 and opens numeric keypad on tap -->
+        <!-- Alphanumeric keypad (inputmode="text") supporting both letters & numbers -->
         <input class="manual-input" type="text" inputmode="numeric" id="manualInput"
-          value="UPBL04"
+          value=""
           placeholder="CNR Number यहाँ लिखें… (comma से multiple)"
           autocomplete="off" autocorrect="off"
           autocapitalize="characters" spellcheck="false"/>
         <div style="font-size:10px;color:var(--slate-400);margin-bottom:8px;margin-top:-4px;">
-          Multiple entries: comma से अलग करें — e.g. <code>UPBL04..., UPBL04...</code><br>
+          Multiple entries: comma से अलग करें — e.g. <code>UPBL04..., UP60U1234</code><br>
           Case Number format: <code>Number/Year</code> — e.g. <code>123/2026, 45/2025</code>
         </div>
-        <div style="display:flex;gap:8px;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn btn-primary btn-half" id="manualSendBtn">📤 Send to PC</button>
-          <button class="btn btn-dark btn-half"    id="manualClearBtn">🗑️ Clear</button>
+          <button class="btn btn-teal btn-half"    id="manualCheckDbBtn">🔍 Check in DB</button>
+          <button class="btn btn-dark btn-full btn-sm" id="manualClearBtn">🗑️ Clear</button>
         </div>
         <div class="s-ok" id="manualOk" style="margin-top:6px;"></div>
+
+        <!-- Inline Manual DB Lookup Result Table -->
+        <div id="manualDbResultCard" style="display:none;margin-top:12px;border-top:1px solid var(--slate-200);padding-top:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <div style="font-size:12px;font-weight:700;color:var(--slate-700);" id="manualDbResultTitle">🗄️ Database Result</div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="db-badge found" id="manualDbResultBadge">0 Found</span>
+              <button class="btn btn-green btn-xs" id="manualDbSendAllBtn" type="button" style="display:none;">📤 Send All</button>
+            </div>
+          </div>
+          <div id="manualDbResultBody"></div>
+        </div>
       </div>
 
       <div class="info info-blue">
-        💡 QR scan या CNR manually type करके PC को send करें।<br>
-        PC offline हो तो Pending Queue में जाएगा।
+        💡 QR scan या CNR manually type करके PC को send करें या <b>🔍 Check in DB</b> से कोर्ट व चालान देखें।
       </div>
 
     </div><!-- /tab-qr -->
@@ -653,6 +748,12 @@
       <label class="global-setting" style="display:flex;align-items:center;gap:8px;padding:9px 10px;margin:0 0 10px;border:1.5px solid #bfdbfe;background:#eff6ff;border-radius:10px;font-size:12px;font-weight:700;color:#1e3a8a;cursor:pointer;">
         <input type="checkbox" id="continuousCamera" style="width:18px;height:18px;accent-color:#2563eb;"/> Enable Continuous Scan Loop
         <span style="font-weight:400;font-size:10px;color:#3b82f6;">Send के बाद camera अपने-आप फिर खुलेगा</span>
+      </label>
+
+      <!-- Vehicle / Challan CSV DB Check toggle -->
+      <label class="global-setting" style="display:flex;align-items:center;gap:8px;padding:9px 10px;margin:0 0 10px;border:1.5px solid #bbf7d0;background:#f0fdf4;border-radius:10px;font-size:12px;font-weight:700;color:#14532d;cursor:pointer;">
+        <input type="checkbox" id="dbCheckToggle" style="width:18px;height:18px;accent-color:#16a34a;"/> 🚗 Vehicle / Challan DB Check
+        <span style="font-weight:400;font-size:10px;color:#15803d;">ON: Tap करते ही CSV से Court व Challan दिखेगा</span>
       </label>
 
       <!-- Source buttons: Camera Capture + Upload -->
@@ -680,24 +781,24 @@
       <div class="card" id="ocrResultCard" style="display:none;">
         <div class="card-title">📄 Extracted Text
           <span style="font-size:10px;color:var(--slate-400);font-weight:400;">
-            (⚡ = 1-tap send · शब्दों पर tap = comma से जुड़ेंगे)
+            (⚡ = 1-tap send · शब्दों पर tap करें)
           </span>
         </div>
 
-        <!-- 1-Tap Lightning Buttons for all UP... words -->
+        <!-- 1-Tap Lightning Buttons for UP... words & Vehicle numbers -->
         <div id="ocr-quick-cnr-box" style="display:none;flex-wrap:wrap;gap:6px;margin-bottom:8px;"></div>
 
-        <!-- Smart Highlight Box: tap a highlighted word to append with comma to textarea -->
+        <!-- Smart Highlight Box -->
         <div id="ocr-highlight-box" contenteditable="false"></div>
 
         <!-- Editable textarea -->
         <textarea id="ocrResultBox"
-          style="width:100%;min-height:100px;max-height:200px;resize:vertical;
+          style="width:100%;min-height:90px;max-height:200px;resize:vertical;
             border:1.5px solid var(--slate-200);border-radius:8px;padding:10px;
             font-size:12px;font-family:monospace;line-height:1.6;
             color:var(--slate-700);background:var(--slate-50);outline:none;
             transition:border-color .2s;box-sizing:border-box;"
-          placeholder="ऊपर के words पर tap करें — वे comma (,) से जुड़ते जाएँगे (या खुद टाइप करें)…"
+          placeholder="ऊपर के words पर tap करें — वे यहाँ दिखेंगे (या खुद टाइप करें)…"
           spellcheck="false" autocorrect="off" autocapitalize="off"
         ></textarea>
         <div style="display:flex;gap:8px;margin-top:8px;">
@@ -712,8 +813,20 @@
           </button>
         </div>
         <div style="font-size:10px;color:var(--slate-400);margin-top:5px;">
-          💡 "Send to Queue" comma (,) या नई लाइन से अलग सभी आइटम्स को queue में डालेगा
+          💡 DB Check OFF होने पर tap किए गए शब्द comma (,) से जुड़ेंगे
         </div>
+      </div>
+
+      <!-- CSV Database Lookup Result Card (Table Form) -->
+      <div class="card" id="dbResultCard" style="display:none;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <div class="card-title" style="margin-bottom:0;" id="dbResultTitle">🗄️ Database Result</div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span class="db-badge found" id="dbResultBadge">0 Found</span>
+            <button class="btn btn-green btn-xs" id="dbSendAllBtn" type="button" style="display:none;">📤 Send All</button>
+          </div>
+        </div>
+        <div id="dbResultBody"></div>
       </div>
 
       <div class="info info-orange">
@@ -753,6 +866,38 @@
          TAB 3: SETTINGS
     ══════════════════════════════════ -->
     <div class="tab-panel" id="tab-settings">
+
+      <!-- CSV Vehicle / Challan Database Upload Card -->
+      <div class="settings-card">
+        <div class="settings-hdr">🗄️ Vehicle &amp; Challan CSV / Excel Database (Persistent)</div>
+        <div class="settings-body">
+          <div class="csv-stats-box" id="csvDbStats">
+            Status: <b id="csvDbStatusLabel">⚪ कोई CSV अपलोड नहीं है</b><br>
+            Records: <b id="csvDbCountLabel">0</b><br>
+            Last Updated: <span id="csvDbTimeLabel">—</span>
+          </div>
+
+          <label class="csv-upload-btn" id="csvUploadLabel">
+            <input type="file" id="csvDbInput" accept=".csv,text/csv"/>
+            📁 Upload CSV File (1–2 Lakh Rows Supported)
+          </label>
+
+          <div class="ocr-prog" id="csvProg" style="margin-top:10px;margin-bottom:4px;">
+            <div class="prog-bar-wrap"><div class="prog-bar" id="csvBar"></div></div>
+            <div class="prog-label" id="csvProgLabel">Reading CSV…</div>
+          </div>
+
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            <button class="btn btn-red-soft btn-full btn-sm" id="clearCsvDbBtn" type="button">
+              🗑️ Remove / Clear Saved Database
+            </button>
+          </div>
+          <div class="s-hint">
+            💡 यह डेटाबेस आपके फोन में स्थायी रूप से सेव रहता है (ऐप बंद करने पर भी नहीं हटेगा)। कॉलम: <b>Vehicle Number</b>, <b>Challan Number</b>, <b>Court Name</b>।
+          </div>
+        </div>
+      </div>
+
       <div class="settings-card">
         <div class="settings-hdr">🔥 Firebase Configuration</div>
         <div class="settings-body">
@@ -774,16 +919,21 @@
       </div>
 
       <div class="settings-card">
-        <div class="settings-hdr">📊 Connection Status</div>
+        <div class="settings-hdr">📊 Connection Status &amp; Device Info</div>
         <div class="settings-body" style="font-size:12px;line-height:1.9;color:var(--slate-600);">
           Firebase: <span id="cfgStatusLabel" style="font-weight:600;">Connecting…</span><br>
           PC Status: <span id="cfgPcStatus"    style="font-weight:600;">—</span><br>
+          Device ID: <span id="cfgDeviceId"    style="font-family:monospace;font-size:11px;">—</span><br>
           DB URL:    <span id="cfgUrlDisplay"  style="font-family:monospace;font-size:11px;">—</span><br>
           Offline Queue: <span id="offlineQueueCount" style="font-weight:600;color:var(--red);">0 items</span>
           <div style="margin-top:10px;">
             <button class="btn btn-dark btn-sm" id="reconnectFbBtn" type="button">🔄 Reconnect Firebase</button>
           </div>
         </div>
+      </div>
+
+      <div style="text-align:center;font-size:11px;color:var(--slate-400);padding:6px 0 12px;font-weight:600;">
+        ⚖️ PWA Scanner by Vijay
       </div>
     </div><!-- /tab-settings -->
 
